@@ -1,0 +1,10 @@
+{
+  "environments": {
+    "production": {
+      "EXAMPLE_VAR": "value-prod"
+    },
+    "staging": {
+      "EXAMPLE_VAR": "value-staging"
+    }
+  }
+}

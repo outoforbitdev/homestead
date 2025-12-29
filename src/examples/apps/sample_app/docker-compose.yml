@@ -1,0 +1,8 @@
+version: '3.8'
+services:
+  web:
+    image: "nginx:${TAG}"
+    ports:
+      - "8081:80"
+    volumes:
+      - "${DATA_DIR:-./data}:/data:rw"
