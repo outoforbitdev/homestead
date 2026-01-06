@@ -1,11 +1,9 @@
-import asyncio
 import os
 import json
-import uuid
-import shlex
-import subprocess
 from datetime import datetime
 from typing import Optional
+
+from docker_client import DockerClient
 
 
 class Deployment:
@@ -59,17 +57,7 @@ class Deployment:
             pass
         return env
 
-    async def _run_command(self, cmd, env=None, cwd=None):
-        # Use subprocess.run in a thread to keep implementation simple
-        loop = asyncio.get_running_loop()
-        def run():
-            completed = subprocess.run(cmd, shell=True, capture_output=True, env=env, cwd=cwd, text=True)
-            return completed
-        completed = await loop.run_in_executor(None, run)
-        out = completed.stdout
-        err = completed.stderr
-        rc = completed.returncode
-        return rc, out, err
+    # DockerClient handles running docker commands.
 
     async def run(self):
         self.status = "running"
@@ -94,8 +82,8 @@ class Deployment:
                 return
 
             # Step 1: pull images
-            cmd_pull = f"docker compose -f {shlex.quote(compose_file)} pull"
-            rc, out, err = await self._run_command(cmd_pull, env=env, cwd=self.application_dir)
+            docker = DockerClient()
+            rc, out, err = await docker.pull(compose_file, env=env, cwd=self.application_dir)
             self.logs += f"--- PULL ---\n{out}\n{err}\n"
             if rc != 0:
                 self.status = "failed"
@@ -104,8 +92,7 @@ class Deployment:
                 return
 
             # Step 2: up -d
-            cmd_up = f"docker compose -f {shlex.quote(compose_file)} up -d"
-            rc, out, err = await self._run_command(cmd_up, env=env, cwd=self.application_dir)
+            rc, out, err = await docker.up(compose_file, env=env, cwd=self.application_dir, detach=True)
             self.logs += f"--- UP ---\n{out}\n{err}\n"
             if rc != 0:
                 self.status = "failed"
