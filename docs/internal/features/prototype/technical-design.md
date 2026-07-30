@@ -27,18 +27,19 @@ This document records implementation decisions for the Homestead platform and se
 | Log store | Phase 3; deferred |
 | Manifest format | Homestead YAML (two-tier: index + per-stack Docker Compose files) |
 | Docker Compose spec | Per-stack compose files conform to the Docker Compose specification |
-| Database config | Service-level metadata in manifest index; Option C networking |
+| Database management | Agent-managed database clusters, decoupled from stacks; top-level `database_clusters:` manifest section; agent owns the cluster container, network, and per-consumer credentials |
 | Polling strategy | Fixed interval (default 60s, configurable) |
 | Deployment failure | Retry with exponential backoff; N attempts (default 3, configurable) |
 | Backup storage | Local attached storage |
-| Backup execution | **[OPEN]** Linked to state store hosting — resolve together. See Section 12.4 |
-| State store hosting | **[OPEN]** Linked to backup execution — resolve together. See Section 8.1 |
+| Backup execution | Dedicated backup container on the `homestead_backup` network |
+| State store hosting | Agent-bootstrapped PostgreSQL, deployed via the manifest |
 | Notification (Phase 1) | Write to state store only |
 | Notification (Phase 2) | Portal exposes a read API for CI to query deployment status |
 | Notification (future) | Modular notification provider plugin |
 | Frontend framework | Next.js (React) — Phase 2 |
 | Git authentication | SSH key (recommended); HTTPS token supported |
 | Stack deploy method | `docker stack deploy` CLI for Phase 1; SDK Services API migration planned |
+| Health/status endpoint | Local HTTP server on `127.0.0.1:9090` (configurable); `/health` liveness, `/status` readiness detail |
 
 ---
 
@@ -116,8 +117,7 @@ Relevant systemd unit properties:
 - `User=homestead` — unprivileged service account.
 - `EnvironmentFile=/etc/homestead/secrets.env` — loads bootstrap credentials into the process environment at startup (see Section 15.1).
 - `Restart=on-failure` / `RestartSec=10` — automatic restart on crash.
-- `After=docker.service` / `Requires=docker.service` — ensures Docker is available before the agent starts.
-- After the state store decision is resolved (Section 8.1), a dependency on the PostgreSQL service may be added here.
+- `After=docker.service` / `Requires=docker.service` — ensures Docker is available before the agent starts. No separate systemd dependency on PostgreSQL is needed — the agent bootstraps the state store itself as part of its own startup sequence (see Section 8.1).
 
 ### 4.3 Agent Configuration
 
@@ -149,6 +149,10 @@ log_level: info
 deployment:
   max_retries: 3
   retry_base_interval: 30s
+
+health:
+  bind_address: 127.0.0.1
+  port: 9090
 ```
 
 ### 4.4 Startup Sequence
@@ -157,9 +161,10 @@ deployment:
 2. Validate that all required environment variables (bootstrap credentials) are present.
 3. Validate that required external tools are installed (`git`, `docker`).
 4. Initialise the configured providers (config, secret, state store).
-5. Verify state store connectivity; apply any pending schema migrations.
-6. Ensure the `homestead_backup` Docker network exists; create it if not.
-7. Enter the main polling loop.
+5. Verify state store connectivity. If unreachable, fetch the manifest and deploy the state store stack before proceeding (see Section 8.1). Once reachable, apply any pending schema migrations.
+6. Ensure the `homestead_backup` Docker network exists; create it if not. Verify the backup container is deployed and healthy; if unreachable, deploy it (see Section 12.7).
+7. Start the local health/status HTTP server (see Section 4.6).
+8. Enter the main polling loop.
 
 ### 4.5 Package Structure
 
@@ -189,6 +194,29 @@ homestead-agent/
 └── go.mod
 ```
 
+### 4.6 Health and Status Endpoint
+
+The agent exposes a local-only HTTP server for liveness and readiness checks, bound to `health.bind_address:health.port` in `agent.yml` (default `127.0.0.1:9090`). Binding to `127.0.0.1` keeps the endpoint unreachable off-host, consistent with the PRD requirement that the agent have no inbound network interface reachable from outside the host (PRD BA-01) — this is a local diagnostic surface for systemd and host-local monitoring tools, not a network API.
+
+Two endpoints are exposed:
+
+- **`GET /health`** — simple liveness check. Returns `200 OK` if the agent process is running and the main polling loop is alive (not deadlocked or panicked). Returns no body detail beyond a plain `ok`. This is what `systemd`'s `ExecStartPost`/watchdog or an external process supervisor should poll.
+- **`GET /status`** — readiness and dependency detail. Returns `200 OK` with a JSON body describing the state of each dependency:
+
+```json
+{
+  "status": "ok",
+  "state_store": { "reachable": true },
+  "config_provider": { "reachable": true, "last_poll_at": "2026-07-30T14:32:00Z", "last_manifest_hash": "a1b2c3d" },
+  "secret_provider": { "reachable": true },
+  "backup_container": { "reachable": true }
+}
+```
+
+`/status` returns `503 Service Unavailable` (with the same JSON body) if any dependency is unreachable, so it can also be used as a stricter readiness probe where a degraded dependency should be treated as unhealthy. `/health` never reflects dependency state — it only reflects process liveness, so a database outage does not cause systemd to restart an otherwise-healthy agent process.
+
+Both endpoints are read-only and unauthenticated, consistent with binding to loopback only. Neither endpoint accepts any input beyond the HTTP method and path.
+
 ---
 
 ## 5. Plugin Architecture
@@ -211,6 +239,12 @@ type SecretProvider interface {
     // GetSecrets retrieves all requested keys from the given project in a single call.
     // Returns a map of env var name → secret value.
     GetSecrets(ctx context.Context, projectRef string, keys []string) (map[string]string, error)
+
+    // SetSecret writes a single key/value pair to the given project, creating or
+    // overwriting it. Used by the database cluster provisioning pipeline (Section 12) to
+    // store generated per-consumer database credentials. Not used for any other purpose —
+    // the agent does not otherwise write to the secret store.
+    SetSecret(ctx context.Context, projectRef string, key string, value string) error
 }
 
 // StateStore persists deployment events and pipeline state.
@@ -312,7 +346,11 @@ For each service deployment, the agent calls `SecretProvider.GetSecrets()` with 
 
 Secrets are held in memory only for the duration of the deployment operation and are not written to disk or logged.
 
-### 7.3 Secret Injection Model
+### 7.3 Secret Writing
+
+The Infisical implementation also satisfies `SecretProvider.SetSecret()` (Section 5.1), used exclusively by database credential provisioning (Section 12.2). Generated per-consumer database credentials are written to a dedicated Infisical project (e.g. `homestead-databases`) under a key derived from the cluster and consumer service names (e.g. `MYAPP_POSTGRES_API_DATABASE_URL`), then read back through the normal `GetSecrets()` path at deploy time like any other declared secret. The agent never writes to the `secret_project` a service declares for its own manifest-authored secrets — only to the dedicated database-credentials project it manages itself.
+
+### 7.4 Secret Injection Model
 
 Secrets are injected into containers as environment variables at deploy time. The agent constructs a `map[string]string` of `ENV_VAR_NAME → value` and passes this to the Docker stack deployment (see Section 10.2). Application containers declare which env vars they expect; they have no knowledge of or dependency on Infisical.
 
@@ -320,22 +358,15 @@ Secrets are injected into containers as environment variables at deploy time. Th
 
 ## 8. State Store — PostgreSQL Implementation
 
-### 8.1 Hosting **[OPEN]**
+### 8.1 Hosting
 
-The agent requires a running PostgreSQL instance to record deployment state. If PostgreSQL is itself managed by the agent as a Swarm stack, a startup ordering problem exists: the agent cannot record state until PostgreSQL is running, but PostgreSQL isn't running until the agent deploys it.
+**Decision: Agent-bootstrapped.** PostgreSQL is defined in the manifest like any other stack. On startup, if the state store is unreachable, the agent deploys the state store stack first (before reading any other state), initialises the schema, and then proceeds normally. Deployment events from the state store's own initial deploy are not recorded (accepted as a known gap).
 
-Three options:
+This is the consistent pairing with the backup execution model (Section 12.7): the agent already owns bootstrapping the dedicated backup container as Swarm infrastructure, so having it also bootstrap the state store keeps the agent responsible for its full runtime infrastructure rather than splitting responsibility between the agent and a separate systemd-managed component. It also means a single machine can be brought up from nothing but the agent binary and `agent.yml` — no separate database provisioning step is required before the agent can run.
 
-**Option A — Independent hosting (recommended for Phase 1)**
-PostgreSQL runs as a separately managed Docker container, started by a systemd service (`homestead-db.service`) independent of the agent. The agent's unit file declares `After=homestead-db.service`. The agent waits for PostgreSQL to be reachable on startup before proceeding. This avoids the ordering problem entirely and keeps the agent's own infrastructure outside the manifest-managed scope.
+The agent requires a running PostgreSQL instance to record deployment state. Because PostgreSQL is itself managed by the agent as a Swarm stack, the startup sequence (Section 4.4) must account for the ordering problem: the agent cannot record state until PostgreSQL is running, but PostgreSQL isn't running until the agent deploys it. This is handled by treating the state store stack as a special case deployed before the polling loop starts, using the manifest's committed state (or a minimal bootstrap manifest, if the state store definition is not yet present in the config repo) rather than waiting on a state-store write to succeed first.
 
-**Option B — Agent-bootstrapped**
-PostgreSQL is defined in the manifest. On startup, if the state store is unreachable, the agent deploys the state store stack first (before reading any other state), initialises the schema, and then proceeds normally. Deployment events from the state store's own initial deploy are not recorded (accepted as a known gap). Adds complexity to the startup sequence.
-
-**Option C — Separate bootstrap script**
-A one-time setup script provisions PostgreSQL as a Docker container and creates the schema. The agent assumes PostgreSQL is already present and healthy. Operationally similar to Option A but without the systemd service dependency.
-
-**Decision constraint:** This decision is linked to the backup execution model (Section 12.4) and must be resolved together with it. If backup execution uses Option A (agent `docker exec`), the state store should use Option A (independent hosting) — the agent bootstraps nothing, keeping its own infrastructure outside manifest scope. If backup execution uses Option B (dedicated backup container), the agent already owns the bootstrapping of Swarm infrastructure, and Option B (agent-bootstrapped state store) is the consistent choice. Do not resolve one without the other.
+Rejected alternatives are recorded in Section 18.15.
 
 ### 8.2 Schema
 
@@ -373,11 +404,11 @@ CREATE TABLE service_state (
     PRIMARY KEY (stack_name, service_name)
 );
 
--- Records backup job outcomes.
+-- Records backup job outcomes. Always keyed by cluster name — backups operate
+-- at cluster granularity (Section 12.5), never per logical database or app-stack.
 CREATE TABLE backup_records (
     id              UUID PRIMARY KEY DEFAULT gen_random_uuid(),
-    stack_name      TEXT NOT NULL,
-    service_name    TEXT NOT NULL,
+    cluster_name    TEXT NOT NULL,
     backup_type     TEXT NOT NULL,  -- scheduled | pre-deploy
     status          TEXT NOT NULL,  -- succeeded | failed
     destination     TEXT NOT NULL,
@@ -419,8 +450,19 @@ config-repo/
 
 ### 9.2 Manifest Schema
 
+Database **clusters** are declared in a top-level `database_clusters:` section, independent of any stack. A cluster is a single running database engine instance (one container, one running `postgres` process) that may hold **more than one** logical database inside it — one per consuming service, provisioned automatically (Section 12.2). A cluster is a fully agent-managed resource — there is no corresponding entry in any Compose file. App services declare which clusters they depend on via a `database_clusters:` list on the service; the agent provisions a dedicated logical database inside that cluster for each declaring consumer. See Section 12 for the full database cluster management model.
+
 ```yaml
 version: "1"
+
+database_clusters:
+  - name: myapp-postgres                # unique cluster identifier
+    engine: postgres
+    version: "16"
+    backup:
+      schedule: "0 2 * * *"             # cron expression (UTC)
+      destination: /mnt/backup/myapp-postgres
+      retention_days: 7
 
 stacks:
   - name: myapp                        # Swarm stack name; must be unique
@@ -430,18 +472,9 @@ stacks:
         type: application
         secret_project: myapp-prod     # Infisical project reference
         secrets:
-          - DATABASE_URL               # env var names to fetch from secret provider
-          - API_KEY
-      postgres:
-        type: database
-        secret_project: myapp-prod
-        secrets:
-          - POSTGRES_PASSWORD
-          - POSTGRES_USER
-        backup:
-          schedule: "0 2 * * *"       # cron expression (UTC)
-          destination: /mnt/backup/myapp/postgres
-          retention_days: 7
+          - API_KEY                    # env var names to fetch from secret provider
+        database_clusters:
+          - myapp-postgres             # injects a generated DATABASE_URL for a dedicated database in this cluster
 
   - name: monitoring
     compose: stacks/monitoring.yml
@@ -455,18 +488,22 @@ stacks:
 
 **Field notes:**
 
-- `name` becomes the Docker Swarm stack name. Must be a valid Swarm stack name (alphanumeric, hyphens, underscores).
+- `database_clusters[].name` is the unique cluster identifier, referenced by consuming services. Must be unique across the whole manifest (not just within a stack). One cluster can be depended on by any number of services — each gets its own logical database and credential inside that same cluster (Section 12.2), not a separate cluster.
+- `database_clusters[].engine` / `version` select the agent's built-in provisioning template (Section 12.1). `postgres` / `16` is the only supported combination in Phase 1.
+- `database_clusters[].backup` follows the same shape as before, now attached to the cluster entry rather than a service. Backups operate at cluster granularity (Section 12.5) — one backup captures every logical database in the cluster, not just one consumer's.
+- `name` (stack) becomes the Docker Swarm stack name. Must be a valid Swarm stack name (alphanumeric, hyphens, underscores).
 - `service` keys must exactly match service names in the referenced compose file.
-- `type: database` triggers database guardrails on deploy (pre-deploy backup, volume validation) and registers the service for scheduled backups.
+- `type: application` is now the only service type — `type: database` no longer exists (see Section 12).
+- A service's `database_clusters:` list names one or more entries from the top-level `database_clusters:` section. For each, the agent injects a generated `<CLUSTER_NAME>_DATABASE_URL`-style env var pointing at that service's own dedicated logical database within the named cluster (Section 12.2) — the service's Compose file only needs to declare that it expects the env var, with no host, port, or credential wiring of its own.
 - `secret_project` can be set at the service level. A stack-level default may be added in a future schema version.
 - `backup.destination` is a path on the host, expected to be a mounted external storage volume.
 - `backup.schedule` follows standard cron syntax. The agent validates the expression on startup.
 
 ### 9.3 Stack Compose Files
 
-Stack compose files conform to the **Docker Compose specification**. The agent does not modify or extend the compose spec. All homestead-specific metadata lives in `manifest.yml`.
+Stack compose files conform to the **Docker Compose specification**. The agent does not modify or extend the compose spec, and never asks the operator to reference agent-managed resources (networks, database cluster containers) by name. All homestead-specific metadata lives in `manifest.yml`; all cluster network wiring is generated by the agent at deploy time (Section 12.3).
 
-Example stack with an application service and a co-located database service:
+Example stack with an application service that depends on a database cluster:
 
 ```yaml
 # stacks/myapp.yml
@@ -474,12 +511,10 @@ services:
   api:
     image: myrepo/api:1.2.3
     environment:
-      - DATABASE_URL
+      - MYAPP_POSTGRES_DATABASE_URL   # injected by the agent; not declared elsewhere in this file
       - API_KEY
     ports:
       - "8080:8080"
-    networks:
-      - internal
     deploy:
       replicas: 1
       update_config:
@@ -492,26 +527,9 @@ services:
       interval: 10s
       timeout: 5s
       retries: 3
-
-  postgres:
-    image: postgres:16
-    environment:
-      - POSTGRES_PASSWORD
-      - POSTGRES_USER
-    volumes:
-      - postgres_data:/var/lib/postgresql/data
-    networks:
-      - internal          # reachable by api on the stack-internal network
-      - homestead_backup  # reachable by the backup mechanism
-
-volumes:
-  postgres_data:
-
-networks:
-  internal:
-  homestead_backup:
-    external: true        # created and managed by the homestead agent
 ```
+
+Note there is no `postgres` service, no `volumes:` block, and no `networks:` block in this file at all — the cluster and its network attachment are entirely agent-managed and never appear in operator-authored Compose. See Section 12.3 for how the agent attaches `api` to `myapp-postgres`'s network without the operator declaring it.
 
 The `deploy.update_config.order: start-first` directive instructs Swarm to start the new container and wait for its health check to pass before stopping the old container. This is the rolling update strategy for all application services.
 
@@ -521,9 +539,9 @@ On each manifest fetch, the agent validates:
 
 - All referenced compose file paths exist in the config repo.
 - Every service key in the manifest matches a service name in the corresponding compose file.
-- Every service with `type: database` is attached to the `homestead_backup` network in its compose file.
+- Every cluster name referenced in a service's `database_clusters:` list exists in the top-level `database_clusters:` section.
+- No two clusters share the same `name`; no two stacks share the same `name`.
 - All `backup.schedule` values are valid cron expressions.
-- No two stacks share the same `name`.
 
 Validation failures are written as a `pipeline_event` with `event_type: manifest_validation_failed` and the polling loop continues on the last valid manifest.
 
@@ -581,10 +599,10 @@ The agent runs a polling loop on the interval configured in `agent.yml` (`config
 
 1. Calls `ConfigProvider.Fetch()` with the last-seen manifest hash.
 2. If no change (`nil` manifest returned), the loop sleeps until the next interval.
-3. If a change is detected, the agent computes which stacks have changed by diffing service image tags in the new manifest against the last-deployed manifest.
-4. For each changed stack, initiates a deployment (see Section 11.3).
+3. If a change is detected, the agent computes which stacks and which database clusters have changed by diffing the new manifest against the last-deployed manifest.
+4. For each changed cluster, initiates a cluster deployment (see Section 12.1). For each changed stack, initiates a stack deployment (see Section 11.3).
 
-Changed stacks are deployed concurrently up to a configurable limit (default: unbounded for Phase 1, likely low service counts).
+Each changed stack or cluster is dispatched as an independent goroutine. See Section 11.5 for the full concurrency model, including how simultaneous deployments and backup jobs are coordinated.
 
 ### 11.2 Change Detection
 
@@ -592,7 +610,10 @@ A stack is considered changed if any of the following differ from the last deplo
 
 - Any service's image tag.
 - Any service's secret key list.
+- Any service's `database_clusters:` list.
 - The compose file content hash (computed independently from the manifest hash).
+
+A cluster is considered changed if it is newly added or removed from `database_clusters:` (Section 12.4); an in-place change to an existing cluster's `engine` or `version` is not yet handled (Section 19, Open Question 2).
 
 The manifest hash (git commit SHA) is stored in the state store after a successful deployment. On agent restart, the last-deployed hash is read from the state store, not from in-memory state.
 
@@ -602,16 +623,17 @@ For each changed stack, the agent executes the following sequence, recording a `
 
 ```
 1.  RecordDeployment(status=pending)
-2.  For each service in the stack marked type=database:
-    a. ValidateVolumeMapping (abort if misconfigured — see Section 12.3)
-    b. RunPreDeployBackup (abort if backup fails — see Section 12.2)
-3.  GetSecrets for all services in the stack
-4.  Execute `docker stack deploy`
+2.  For each service in the stack with a non-empty `database_clusters:` list:
+    a. Ensure each named cluster exists and is healthy (see Section 12.1) — abort if not
+    b. Ensure a dedicated logical database and credential exist for each (cluster, service) pair, provisioning if needed (see Section 12.2)
+    c. Generate the network-attachment Compose overlay for this stack (see Section 12.3)
+3.  GetSecrets for all services in the stack (includes injected database credentials, Section 12.2)
+4.  Execute `docker stack deploy` with the operator's compose file plus any generated overlay
 5.  Poll Swarm until all services reach desired replica count and health
 6.  UpdateDeployment(status=succeeded) + UpdateServiceState
 ```
 
-If any step fails, the deployment moves to the retry logic (Section 11.4). Steps 2a and 2b are run in order and must both succeed before any Docker operation is attempted.
+If any step fails, the deployment moves to the retry logic (Section 11.4). Steps 2a–2c are run in order and must all succeed before any Docker operation is attempted on the stack itself. Cluster *provisioning* (creating a new cluster container) and *pre-deploy backup* happen as part of the cluster's own deployment sequence (Section 12.1, Section 12.5), triggered independently when `database_clusters:` changes — not as part of every app stack deploy.
 
 ### 11.4 Failure Handling and Retry
 
@@ -630,69 +652,149 @@ On each retry, the full deployment sequence (including pre-deploy backup) is re-
 
 Transient failures (network timeouts, brief Swarm unavailability) are the primary target for retry. A fundamentally broken image (bad health check, crash loop) will exhaust retries and halt — the operator must push a corrected image tag or revert the manifest.
 
+### 11.5 Concurrency Model
+
+The agent is single-threaded with respect to manifest polling, but uses goroutines for deployment and backup execution. This section defines the full concurrency model so that the rules are explicit rather than assumed.
+
+#### Polling loop
+
+The polling loop runs on a single goroutine. It is strictly sequential: one `ConfigProvider.Fetch()` call completes before the next begins. The loop does not re-enter while a poll is in progress. If the poll interval elapses while deployments are still running, the next poll fires as scheduled regardless — deployments run independently of the polling loop.
+
+```
+polling goroutine:
+  while true:
+    sleep(poll_interval)
+    manifest, hash = ConfigProvider.Fetch(lastHash)
+    if manifest changed:
+      for each changed stack:
+        go deploy(stack)   ← fire-and-forget; does not block the polling loop
+    lastHash = hash
+```
+
+#### Per-stack deployment lock
+
+Each stack has an associated mutex (held in a `sync.Map` keyed by stack name). A deployment goroutine acquires the lock for its stack before beginning the deployment sequence and releases it on completion or final failure.
+
+If the polling loop detects a change to a stack that is currently deploying (i.e., the lock is held), it does not start a second deployment. Instead, it records the new manifest hash as a pending change for that stack. When the in-progress deployment finishes, the polling loop picks up the pending change on the next poll cycle — it does not need to do anything special, because the next `ConfigProvider.Fetch()` will return the current manifest and the diff will detect the still-outstanding change.
+
+This means:
+- Two deployments for the same stack never run concurrently.
+- A slow deployment cannot cause a queue of overlapping deployments to pile up.
+- Different stacks always deploy concurrently (no cross-stack locking).
+
+#### Backup and cluster deployment interaction
+
+Each cluster name has an associated `sync.Mutex` (held in a `sync.Map` keyed by cluster name) shared by the cluster's own deployment sequence (Section 12.1) and the backup scheduler (Section 12.8). This is separate from the per-stack deployment lock above — an app stack deploy that merely *consumes* a cluster (Section 11.3 step 2) does not acquire the cluster's own mutex; it only reads the cluster's current state and its existing credential.
+
+| Situation | Behaviour |
+|---|---|
+| A cluster is being (re)provisioned or removed | Acquires the cluster's mutex before running the pre-deploy backup (Section 12.5). Holds the mutex for the duration of the full sequence (backup → docker deploy or removal → health check). |
+| Scheduled backup fires for a cluster that is currently being (re)deployed | Attempts to acquire the mutex. Fails immediately (non-blocking `TryLock`). Records a `skipped` entry in `backup_records` with reason `deployment_in_progress`. |
+| Scheduled backup fires for a cluster with no deployment in progress | Acquires the mutex, runs the backup, releases the mutex. |
+| Two scheduled backups for the same cluster fire concurrently | Not possible: the cron scheduler fires each job sequentially per entry. If a backup job runs longer than its schedule interval, the next firing is skipped (standard `robfig/cron` behaviour with `WithChain(cron.SkipIfStillRunning(...))`). |
+| Two scheduled backups for different clusters fire concurrently | Both run concurrently. No shared lock. |
+
+The mutex is intentionally coarse (per cluster, not per backup type) to guarantee that a scheduled backup never runs while a pre-deploy backup or a cluster deployment is touching the same container.
+
+#### State store writes
+
+All state store writes go through the single `StateStore` implementation, which uses a connection pool (`pgx/v5/pgxpool`). Write operations from concurrent deployment goroutines and backup goroutines are serialised at the database level — no additional application-level lock is needed. Each operation is wrapped in its own short transaction.
+
+#### Scheduler rebuild on manifest change
+
+When the polling loop detects a manifest change, it rebuilds the backup scheduler (Section 12.8). The rebuild acquires a write lock on the scheduler before stopping the old instance and starting the new one. Backup goroutines that are already running at rebuild time are allowed to finish; they hold their per-cluster mutex, so the new scheduler cannot start a duplicate job for the same cluster before the running job completes.
+
 ---
 
-## 12. Database Service Management
+## 12. Database Cluster Management
 
-### 12.1 Service-Level Identification
+The unit the agent manages is a **database cluster** — a single running database engine instance (one container, one `postgres` process) — not a single logical database. A cluster commonly holds more than one logical database: the agent provisions one dedicated logical database inside the cluster per consuming service (Section 12.2), the same way a hand-run Postgres server hosts multiple `CREATE DATABASE`s side by side. Clusters are managed by the agent as a resource independent of any application stack. An operator declares intent in the manifest's top-level `database_clusters:` section (Section 9.2); the agent owns everything else — the cluster container, its network, its consumers' credentials, and its backups. No cluster ever appears in an operator-authored Compose file.
 
-The agent identifies a service as a database service via the `type: database` field in `manifest.yml`. This identification lives entirely in the manifest — the compose file contains no homestead-specific extensions. The agent uses this to:
+### 12.1 Provisioning Model
 
-- Apply pre-deploy backup and volume validation steps.
-- Skip rolling update semantics (database containers are updated in-place, not start-first).
-- Register the service for scheduled backup jobs.
-- Validate that the service is attached to the `homestead_backup` network.
+Each `database_clusters:` entry is deployed by the agent as its own single-service Swarm stack, generated from a built-in template keyed by `engine`/`version` — not from any file in the config repo. The template defines the image, volume mount, and health check for that engine. Phase 1 supports a single template: `postgres` / `16`.
 
-### 12.2 Pre-Deploy Backup
+Provisioning a new cluster entry follows a sequence structurally similar to an application deployment (Section 11.3), but triggered by a change to `database_clusters:` rather than `stacks:`:
 
-Before any Docker operation on a stack containing a database service, the agent runs a backup for that service. If the backup fails, the deployment is aborted. The operator must investigate the backup failure before the next deployment attempt will proceed.
+```
+1. RecordDeployment(status=pending, stack_name="<cluster name>")
+2. Generate the container spec from the engine/version template
+3. Execute `docker stack deploy` for the cluster's own single-service stack
+4. Poll Swarm until the container reaches desired replica count and health
+5. Proceed to per-consumer database and credential provisioning (Section 12.2) for any newly-declared consumers
+6. UpdateDeployment(status=succeeded) + UpdateServiceState
+```
+
+Each cluster entry has its own per-name deployment lock, following the same per-stack mutex pattern used for application stacks (Section 11.5) — a cluster's own provisioning and any database-provisioning work for its consumers cannot run concurrently.
+
+### 12.2 Per-Consumer Database and Credential Provisioning
+
+The first time a service declares a dependency on a cluster it has not previously depended on, the agent provisions a dedicated logical database and a scoped credential for that (cluster, consumer) pair — the consumer never sees or shares the cluster's other logical databases:
+
+1. Connect to the cluster using the agent's own administrative credentials (generated at cluster provisioning time and held only by the agent — never exposed to any consumer).
+2. Create a role and a logical database scoped to the consumer (for Postgres: `CREATE ROLE <consumer>_role WITH PASSWORD '<generated>'; CREATE DATABASE <consumer>_db OWNER <consumer>_role;`). This is one of potentially several logical databases living inside the same cluster container.
+3. Write the resulting connection string to Infisical via `SecretProvider.SetSecret()` (Section 5.1, Section 7.3), under the dedicated `homestead-databases` project, keyed by cluster and consumer name.
+4. On every subsequent deploy of the consuming service, the agent reads this credential back via the normal `GetSecrets()` path and injects it as `<CLUSTER_NAME>_DATABASE_URL` (env var name derived from the cluster's manifest name, upper-cased) into the consumer's container — the same injection mechanism used for manifest-declared secrets (Section 7.4). The connection string points at the consumer's own logical database within the cluster, not the cluster's default database.
+
+Provisioning happens once per (cluster, consumer) pair, not on every deploy — the agent checks whether the credential already exists in Infisical before generating a new logical database and role, so redeploying a service does not rotate its database credential or create a duplicate logical database.
+
+### 12.3 Network Attachment
+
+The agent creates one dedicated external Docker network per cluster, named `homestead_cluster_<cluster-name>` (e.g. `homestead_cluster_myapp-postgres`), created when the cluster is first provisioned (Section 12.1). This network is never referenced in any operator-authored Compose file.
+
+At deploy time, for each service in a stack with a non-empty `database_clusters:` list, the agent generates a Compose overlay fragment attaching that service to the network of each cluster it depends on, and passes it as an additional `--compose-file` to `docker stack deploy` (Section 10.2) layered on top of the operator's own compose file. The overlay contains only `networks:` entries — the operator's compose file remains standard, unmodified Docker Compose with no homestead-specific content anywhere in the config repo.
+
+This supersedes the per-stack `internal` network model's involvement with clusters entirely (Section 13.1 remains for app-to-app communication within a stack) and replaces the previous shared `homestead_backup` network's role in cluster connectivity (Section 13.3, revised below).
+
+### 12.4 Lifecycle: Change Detection and Removal
+
+The agent diffs `database_clusters:` on each manifest change using the same mechanism used for `stacks:` (Section 11.2): a new entry triggers provisioning (Section 12.1); a change to an existing entry's `engine` or `version` is not supported in Phase 1 — see Section 19, Open Question 2.
+
+When a cluster entry is removed from the manifest, the agent:
+
+1. Runs a final backup of the entire cluster (`backup_type: pre-deploy`, same mechanism as Section 12.6) — this captures every logical database in the cluster, not just one consumer's.
+2. Stops the cluster's container.
+3. Removes the container's volume.
+
+This is a deliberately destructive operation — removing a `database_clusters:` entry deletes every logical database in that cluster after one last backup, including any consumers' data. Operators must treat manifest removal of a cluster as equivalent to tearing down the entire database server, not as merely undeploying it. There is currently no way to remove a single consumer's logical database from a cluster without removing the whole cluster — see Section 19 if per-consumer teardown becomes a real need.
+
+### 12.5 Pre-Deploy Backup
+
+Before any Docker operation that would restart or update a cluster container (including the destructive removal in Section 12.4), the agent runs a backup of the whole cluster. If the backup fails, the operation is aborted. The operator must investigate the backup failure before the next attempt will proceed.
 
 The backup outcome is written to `backup_records` with `backup_type: pre-deploy`.
 
-### 12.3 Volume Validation
+### 12.6 Volume Validation
 
-Before deploying a stack containing a database service, the agent inspects the running container's volume mounts and compares them to the volume mappings declared in the compose file. If a named volume that currently exists would be unmapped (or remapped to a different path) by the new deploy, the deployment is aborted with a descriptive error.
+Before redeploying a cluster (e.g. on a template update), the agent inspects the running container's volume mounts and compares them to the volume mapping defined by the engine template. If the mapping would change in a way that unmaps currently-existing data, the deployment is aborted with a descriptive error.
 
 This prevents accidental data loss from a misconfigured volume mapping surviving an otherwise successful deploy.
 
-### 12.4 Backup Architecture **[OPEN]**
+### 12.7 Backup Architecture
 
-Two approaches are under consideration. This decision must be made before implementing the backup subsystem.
-
-**Option A — Agent-executed (`docker exec`)**
-The homestead agent (systemd process) uses the Docker SDK to run backup commands directly inside the database container. For PostgreSQL, this is `pg_dump`. The agent streams the output to the backup destination on the local filesystem.
-
-- The `homestead_backup` Docker network is not required for this purpose.
-- Simpler — no additional container to manage.
-- The agent process must have Docker socket access (already required for deployment).
-- Backup tooling is whatever is installed inside the database container (standard for official database images).
+**Decision: Dedicated backup container.** A homestead backup agent container runs on the `homestead_backup` Docker network (Section 13.3) and additionally joins every per-cluster network (Section 13.2), giving it direct access to all cluster containers. The main agent triggers backups by invoking commands in the backup container via `docker exec`.
 
 ```
-agent (systemd) ──docker exec──▶ postgres container ──pg_dump──▶ /mnt/backup/
+agent (systemd) ──docker exec──▶ backup container ──TCP──▶ postgres cluster container
+                                  (homestead_cluster_<name> network)
 ```
 
-**Option B — Dedicated backup container**
-A homestead backup agent container runs on the `homestead_backup` Docker network and has direct network access to all database containers on that network. The main agent triggers backups by invoking commands in the backup container via `docker exec`.
+Backups operate at cluster granularity: for the Postgres template, this means `pg_dumpall` rather than `pg_dump` — `pg_dumpall` captures every logical database and role in the cluster in one dump, which is required since a single-database dump would silently omit any other consumer's data sharing the same cluster. A future restore workflow (see below) inherits this granularity: restoring means restoring the whole cluster, not one consumer's logical database in isolation.
 
-- Matches the originally envisioned networking topology.
-- Backup tooling lives in the backup container, not in the database container.
+- Backup tooling lives in the backup container, not in the cluster container.
 - Enables a future restore workflow via the same container.
-- Adds a container to manage; the backup container must be deployed before any database backups can run.
+- The backup container is deployed and bootstrapped by the agent (see Section 8.1) before any cluster backups can run, consistent with the agent-bootstrapped state store decision — the agent already owns bootstrapping Swarm infrastructure it depends on, so backup bootstrapping follows the same pattern.
+- When a new cluster is provisioned (Section 12.1), the agent attaches the backup container to that cluster's new network as part of the provisioning sequence.
 
-```
-agent (systemd) ──docker exec──▶ backup container ──TCP──▶ postgres container
-                                  (homestead_backup network)
-```
+Rejected alternatives are recorded in Section 18.16.
 
-**Decision constraint:** This decision is linked to the state store hosting model (Section 8.1) and must be resolved together with it. Selecting Option B here means the agent already manages bootstrapping Swarm infrastructure (the backup container), making the agent-bootstrapped state store (Section 8.1 Option B) the consistent choice. Selecting Option A here means the agent bootstraps nothing, and the independently hosted state store (Section 8.1 Option A) is the consistent choice. Both pairings are internally consistent — choose based on your preference for operational simplicity (Option A pairing) vs. having the agent fully own its runtime infrastructure (Option B pairing).
+### 12.8 Scheduled Backups
 
-### 12.5 Scheduled Backups
+The agent maintains an in-memory scheduler (using a cron library, e.g., `robfig/cron`) populated from the `backup.schedule` field on each `database_clusters:` entry. On each manifest change, the scheduler is rebuilt to reflect the current manifest state.
 
-The agent maintains an in-memory scheduler (using a cron library, e.g., `robfig/cron`) populated from the `backup.schedule` fields in the manifest. On each manifest change, the scheduler is rebuilt to reflect the current manifest state.
+Scheduled backup jobs run on goroutines managed by the cron scheduler, independently of the polling loop. Coordination with in-progress cluster deployments is handled via a per-cluster mutex, following the same pattern previously described per-service in Section 11.5 — a scheduled backup that cannot acquire the lock because the cluster is currently being (re)deployed is skipped for that run and recorded as `skipped` in `backup_records`.
 
-Scheduled backup jobs run independently of deployments. A scheduled backup does not block or interact with an in-progress deployment. If a backup and a deployment overlap for the same service, the backup is skipped for that run and recorded as `skipped` in `backup_records`.
-
-Backup file naming convention: `<stack_name>_<service_name>_<timestamp>.sql.gz`. Retention enforcement (deletion of backups older than `retention_days`) runs after each backup job completes.
+Backup file naming convention: `<cluster_name>_<timestamp>.sql.gz`. Retention enforcement (deletion of backups older than `retention_days`) runs after each backup job completes.
 
 ---
 
@@ -700,19 +802,23 @@ Backup file naming convention: `<stack_name>_<service_name>_<timestamp>.sql.gz`.
 
 ### 13.1 Per-Stack Internal Networks
 
-Each stack compose file defines an `internal` network (or similarly named network) that is scoped to that stack. Services within the same stack (e.g., `api` and `postgres`) communicate over this network. No service outside the stack can reach services on this network.
+Each stack compose file defines an `internal` network (or similarly named network) that is scoped to that stack, used for communication between application services co-located in the same stack (e.g., an `api` service and a background `worker` service). No service outside the stack can reach services on this network. Database clusters are never on this network — see Section 13.2.
 
 Network naming in Swarm follows the pattern `<stack_name>_<network_name>` (e.g., `myapp_internal`), preventing collisions between stacks.
 
-### 13.2 homestead_backup Network
+### 13.2 Per-Cluster Networks
 
-A single external Docker network named `homestead_backup` is created by the agent on startup and persists for the lifetime of the agent. All services declared as `type: database` in the manifest are attached to this network in their compose files.
+Each database cluster provisioned by the agent (Section 12.1) gets its own dedicated external Docker network, named `homestead_cluster_<cluster-name>`, created at provisioning time and persisting for the cluster's lifetime. The cluster container is the only member of this network until a consuming service is attached to it via the generated Compose overlay (Section 12.3) — regardless of how many logical databases within the cluster different consumers end up depending on, they all share the one network, since network isolation in this model is per-cluster, not per-logical-database.
 
-In Option A (Section 12.4), this network is available for future use (e.g., a backup container, restore tooling) but is not used by the backup process in Phase 1. In Option B, the backup container joins this network.
+This replaces the earlier single shared `homestead_backup` network for database traffic — each cluster is network-isolated from every other cluster and from every stack except the specific consumers declared in the manifest.
 
-### 13.3 Network Lifecycle Management
+### 13.3 homestead_backup Network
 
-The agent creates the `homestead_backup` network on startup if it does not exist. The agent does not delete it on shutdown. Per-stack internal networks are created and managed by Docker Swarm as part of stack lifecycle — the agent does not manage them directly.
+A single external Docker network named `homestead_backup` is created by the agent on startup and persists for the lifetime of the agent. The dedicated backup container (Section 12.7) is a permanent member of this network; it is not used by application or cluster containers. The backup container additionally joins each per-cluster network (Section 13.2) as those clusters are provisioned, giving it direct access to every cluster without any cluster or application container needing to join `homestead_backup` itself.
+
+### 13.4 Network Lifecycle Management
+
+The agent creates the `homestead_backup` network on startup if it does not exist and does not delete it on shutdown. A per-cluster network is created when its cluster is first provisioned and removed when the cluster is removed (Section 12.4). Per-stack internal networks are created and managed by Docker Swarm as part of stack lifecycle — the agent does not manage them directly.
 
 ---
 
@@ -788,7 +894,7 @@ Implementation detail is deferred to the Phase 2 TDD.
 
 | Phase | Scope | Blocking decisions |
 |---|---|---|
-| **Phase 1** | Backend agent: polling, secret fetching, application stack deployment, database guardrails, scheduled backups, state store writes | State store hosting (8.1), Backup execution model (12.4) |
+| **Phase 1** | Backend agent: polling, secret fetching, application stack deployment, database guardrails, scheduled backups, state store writes | None |
 | **Phase 2** | Frontend portal: deployment history, service state, pipeline events, CI query API | None (pending Phase 1 complete) |
 | **Phase 3** | Log collection and log viewer | LogStore provider design |
 | **Phase 4** | Metrics collection and dashboard | Metrics provider design |
@@ -862,14 +968,17 @@ A flat structure (single manifest embedding all compose content) was rejected be
 |---|---|
 | GitHub REST API | Well-suited for a single-file manifest but poorly suited to the two-tier structure. Tracking changes across the index and multiple compose files would require either polling each file independently (multiplying API calls) or enforcing that every compose file change also updates the index — a fragile discipline requirement. A single `git fetch` and commit SHA comparison naturally detects any change anywhere in the repository. |
 
-### 18.8 Database Networking — Option C (service-level metadata, mixed stacks)
+### 18.8 Database Management Model — Agent-managed clusters, decoupled from stacks
 
-**Selected:** Service-level `type: database` field in the manifest index; app and database services co-located in the same stack compose file; database services attached to a shared `homestead_backup` network.
+**Selected:** Database **clusters** (not individual logical databases) are declared in a top-level `database_clusters:` manifest section, fully independent of stacks. Each cluster is a single agent-managed container that can host multiple logical databases — one per consuming service. The agent provisions the cluster container, its network, and a dedicated logical database and credential per consumer; consuming services declare a dependency via `database_clusters:` and receive an injected connection string scoped to their own logical database. See Section 12 for the full design. This decision supersedes an earlier iteration of this document, which co-located database services inside the same stack compose file as their consuming app (service-level `type: database` metadata, shared `homestead_backup` network for all database traffic), and an intermediate iteration that modeled the manifest's unit as a single "database" rather than a cluster capable of holding several.
 
 | Alternative | Reason rejected |
 |---|---|
-| Option A: `type` field as a Docker Compose extension | Would require homestead-specific extensions inside compose files, violating the requirement to use standard Docker Compose spec. |
-| Option B: Separate stacks for app and database | Clean agent logic (stack-level typing) but requires operators to maintain two compose files per logical application and manage an external app-to-db network per stack pair. More operational overhead with limited benefit over Option C. |
+| Manifest unit is a single logical database, not a cluster (intermediate iteration) | Blurred the distinction between the container/engine instance the agent actually provisions and the logical databases living inside it. Made it ambiguous whether two services declaring the same manifest entry would share one database (data leakage) or get separate containers (resource waste) — modeling the cluster as the provisioned unit and the logical database as a per-consumer detail inside it resolves the ambiguity and matches how a hand-run database server actually works. |
+| Service-level metadata, mixed stacks (previous decision) | Operators had to hand-author the database's Compose service block (image, volume, env vars) themselves, and every stack needing a database had to be structured with the database co-located in the same file. This directly conflicted with the goal of consumers never having to configure a database container — provisioning, credentials, and network wiring all had to be hand-written per stack. |
+| `type` field as a Docker Compose extension | Would require homestead-specific extensions inside compose files, violating the requirement to use standard Docker Compose spec. |
+| Separate stacks for app and database, still operator-authored | Clean agent logic (stack-level typing) but still requires operators to hand-author a full database Compose file and manage an external app-to-db network per pairing themselves — solves the co-location problem but not the "consumers shouldn't configure database containers" goal. |
+| One dedicated cluster container per consumer (no multi-tenant clusters) | Simpler credential model (no per-consumer logical database inside a shared container) and stronger isolation, but multiplies the number of running database containers 1:1 with consumers, which is wasteful for a home-lab host with limited resources. Rejected in favor of one cluster serving many consumers via separate logical databases, matching the earlier "one dedicated container per app" decision at the cluster level, not the logical-database level. |
 
 ### 18.9 Secret Provider — Infisical (self-hosted)
 
@@ -932,12 +1041,39 @@ The CLI approach delegates all stack reconciliation logic to a well-tested imple
 - **No shell injection surface.** Building CLI arguments from manifest data (stack names, file paths) requires careful sanitisation. SDK calls use typed parameters with no injection risk.
 - **Custom reconciliation control.** `docker stack deploy` is a black box. The SDK enables the agent to implement its own reconciliation loop: compare desired state (manifest) to actual Swarm state (running services), update only what changed, and produce a precise diff. This would make deployments more predictable and enable features like partial stack updates or controlled sequencing across dependent services.
 
+### 18.15 State Store Hosting — Agent-bootstrapped
+
+**Selected:** PostgreSQL is defined in the manifest and bootstrapped by the agent on startup if unreachable.
+
+| Alternative | Reason rejected |
+|---|---|
+| Independent hosting (separate systemd service, `homestead-db.service`) | Would avoid the startup ordering problem entirely and keep the agent's infrastructure outside manifest scope, but is inconsistent with the dedicated backup container decision (Section 12.7) — that decision already commits the agent to bootstrapping Swarm infrastructure it depends on. Splitting responsibility (agent bootstraps the backup container but not the state store) adds an inconsistent operational model for no real benefit. Also requires a separate systemd unit and manual provisioning step outside the agent's own setup path. |
+| Separate bootstrap script | Operationally similar to independent hosting without the systemd dependency, but still requires a manual provisioning step before the agent can run, and still splits infrastructure ownership between the agent and an external script. Rejected for the same consistency reason as independent hosting. |
+
+### 18.16 Backup Execution — Dedicated backup container
+
+**Selected:** A dedicated backup container on the `homestead_backup` network, bootstrapped by the agent.
+
+| Alternative | Reason rejected |
+|---|---|
+| Agent-executed (`docker exec` directly into the database container) | Simpler — no additional container to manage — but does not match the originally envisioned `homestead_backup` network topology, keeps backup tooling coupled to whatever is installed in each database image, and offers no path to a future restore workflow via a shared container. Consistent state-store pairing would also have required independent PostgreSQL hosting (Section 8.1), which was rejected. |
+
+### 18.17 Health/Status Endpoint — Local HTTP server, loopback-bound
+
+**Selected:** The agent exposes `/health` (liveness) and `/status` (readiness detail) over HTTP bound to `127.0.0.1` (see Section 4.6).
+
+| Alternative | Reason rejected |
+|---|---|
+| No health endpoint (rely on systemd process state only) | `Restart=on-failure` (Section 4.2) only detects process exit, not a live-but-stuck process (e.g., a deadlocked polling loop). A health endpoint lets systemd or an external supervisor detect and act on that failure mode. |
+| Single combined endpoint | A single endpoint conflates "is the process alive" with "are all dependencies healthy." Splitting them lets a supervisor use `/health` for a restart trigger (never wants to restart-loop the agent just because the state store is briefly down) and `/status` for diagnostics/dashboards without those two concerns interfering with each other. |
+| Unix domain socket instead of loopback TCP | More restrictive (no network stack involved at all), but less convenient for common tooling (`curl`, browsers, monitoring agents) that expect plain HTTP over TCP. Loopback TCP already satisfies the no-inbound-network-interface requirement (PRD BA-01) since it is unreachable off-host. |
+
 ---
 
 ## 19. Open Questions
 
 | # | Question | Blocking |
 |---|---|---|
-| 1 | **State store hosting + Backup execution model** (Sections 8.1 and 12.4): These decisions are linked and must be resolved together. Option A pairing: agent `docker exec` backups + independently hosted PostgreSQL. Option B pairing: dedicated backup container + agent-bootstrapped PostgreSQL. See each section for full detail. | Phase 1 startup sequence and backup subsystem |
-| 2 | What S3-compatible or remote backup destination, if any, should be supported alongside local storage in a future phase? (Local-only is confirmed for Phase 1.) | Phase 2+ backup |
-| 3 | Should the agent expose a local health/status endpoint (e.g., on localhost only) to allow systemd or a monitoring tool to check liveness? | Not blocking for Phase 1 |
+| 1 | What S3-compatible or remote backup destination, if any, should be supported alongside local storage in a future phase? (Local-only is confirmed for Phase 1.) | Phase 2+ backup |
+| 2 | How should the agent handle an in-place `engine` or `version` change to an existing `database_clusters:` entry (Section 12.4)? No migration path is defined in Phase 1 — the agent's current behavior for this case is undefined and needs a decision before it can be relied upon. | Phase 1 database cluster management, non-blocking for initial implementation of net-new clusters |
+| 3 | Should there be a way to remove a single consumer's logical database from a cluster (Section 12.4) without tearing down the whole cluster and every other consumer's data with it? Not needed for Phase 1 but likely to come up as soon as more than one service shares a cluster. | Phase 1+ database cluster management, non-blocking |
