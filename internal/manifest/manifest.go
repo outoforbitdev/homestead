@@ -1,4 +1,3 @@
-// internal/manifest/manifest.go
 package manifest
 
 // Manifest is a placeholder for the full Homestead manifest schema

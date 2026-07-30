@@ -1,4 +1,3 @@
-// internal/providers/secret/provider.go
 package secret
 
 import "context"

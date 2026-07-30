@@ -1,4 +1,3 @@
-// internal/providers/config/provider.go
 package config
 
 import (
