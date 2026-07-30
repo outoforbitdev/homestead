@@ -348,7 +348,7 @@ Secrets are held in memory only for the duration of the deployment operation and
 
 ### 7.3 Secret Writing
 
-The Infisical implementation also satisfies `SecretProvider.SetSecret()` (Section 5.1), used exclusively by database credential provisioning (Section 12.2). Generated per-consumer database credentials are written to a dedicated Infisical project (e.g. `homestead-databases`) under a key derived from the cluster and consumer service names (e.g. `MYAPP_POSTGRES_API_DATABASE_URL`), then read back through the normal `GetSecrets()` path at deploy time like any other declared secret. The agent never writes to the `secret_project` a service declares for its own manifest-authored secrets — only to the dedicated database-credentials project it manages itself.
+The Infisical implementation also satisfies `SecretProvider.SetSecret()` (Section 5.1), used exclusively by database cluster credential provisioning (Section 12.2). Two kinds of generated credential are written to a dedicated Infisical project (e.g. `homestead-databases`): each cluster's own administrative credential, keyed by cluster name (e.g. `MYAPP_POSTGRES_ADMIN_URL`), and each per-consumer database credential, keyed by cluster and consumer service name (e.g. `MYAPP_POSTGRES_API_DATABASE_URL`). Per-consumer credentials are read back through the normal `GetSecrets()` path at deploy time like any other declared secret; the administrative credential is read back only by the agent's own cluster-provisioning and backup code paths (Section 12.2, Section 12.7) and is never returned to a consumer's `GetSecrets()` call. The agent never writes to the `secret_project` a service declares for its own manifest-authored secrets — only to the dedicated database-credentials project it manages itself.
 
 ### 7.4 Secret Injection Model
 
@@ -721,19 +721,22 @@ Provisioning a new cluster entry follows a sequence structurally similar to an a
 2. Generate the container spec from the engine/version template
 3. Execute `docker stack deploy` for the cluster's own single-service stack
 4. Poll Swarm until the container reaches desired replica count and health
-5. Proceed to per-consumer database and credential provisioning (Section 12.2) for any newly-declared consumers
-6. UpdateDeployment(status=succeeded) + UpdateServiceState
+5. Generate the cluster's administrative credential and write it to Infisical (see Section 12.2)
+6. Proceed to per-consumer database and credential provisioning (Section 12.2) for any newly-declared consumers
+7. UpdateDeployment(status=succeeded) + UpdateServiceState
 ```
 
 Each cluster entry has its own per-name deployment lock, following the same per-stack mutex pattern used for application stacks (Section 11.5) — a cluster's own provisioning and any database-provisioning work for its consumers cannot run concurrently.
 
 ### 12.2 Per-Consumer Database and Credential Provisioning
 
-The first time a service declares a dependency on a cluster it has not previously depended on, the agent provisions a dedicated logical database and a scoped credential for that (cluster, consumer) pair — the consumer never sees or shares the cluster's other logical databases:
+**Administrative credential.** At cluster provisioning time (Section 12.1, step 5), the agent generates the cluster's own administrative (superuser) credential and writes it to Infisical via `SecretProvider.SetSecret()`, under the dedicated `homestead-databases` project, keyed by cluster name (e.g. `MYAPP_POSTGRES_ADMIN_URL`). This is a durable credential, not held only in agent memory — the agent must be able to re-authenticate as admin against a cluster after its own restart, both to provision new consumers (below) and to run backups (Section 12.7). It is never written into any consumer's `GetSecrets()` response and never injected into any application container — the only readers of this key are the agent's own database-provisioning and backup code paths.
 
-1. Connect to the cluster using the agent's own administrative credentials (generated at cluster provisioning time and held only by the agent — never exposed to any consumer).
+**Per-consumer database and credential.** The first time a service declares a dependency on a cluster it has not previously depended on, the agent provisions a dedicated logical database and a scoped credential for that (cluster, consumer) pair — the consumer never sees or shares the cluster's other logical databases, and never receives the cluster's administrative credential:
+
+1. Connect to the cluster using the administrative credential above (read back from Infisical).
 2. Create a role and a logical database scoped to the consumer (for Postgres: `CREATE ROLE <consumer>_role WITH PASSWORD '<generated>'; CREATE DATABASE <consumer>_db OWNER <consumer>_role;`). This is one of potentially several logical databases living inside the same cluster container.
-3. Write the resulting connection string to Infisical via `SecretProvider.SetSecret()` (Section 5.1, Section 7.3), under the dedicated `homestead-databases` project, keyed by cluster and consumer name.
+3. Write the resulting connection string to Infisical via `SecretProvider.SetSecret()`, under the same `homestead-databases` project, keyed by cluster and consumer name.
 4. On every subsequent deploy of the consuming service, the agent reads this credential back via the normal `GetSecrets()` path and injects it as `<CLUSTER_NAME>_DATABASE_URL` (env var name derived from the cluster's manifest name, upper-cased) into the consumer's container — the same injection mechanism used for manifest-declared secrets (Section 7.4). The connection string points at the consumer's own logical database within the cluster, not the cluster's default database.
 
 Provisioning happens once per (cluster, consumer) pair, not on every deploy — the agent checks whether the credential already exists in Infisical before generating a new logical database and role, so redeploying a service does not rotate its database credential or create a duplicate logical database.
@@ -781,8 +784,10 @@ agent (systemd) ──docker exec──▶ backup container ──TCP──▶ p
 
 Backups operate at cluster granularity: for the Postgres template, this means `pg_dumpall` rather than `pg_dump` — `pg_dumpall` captures every logical database and role in the cluster in one dump, which is required since a single-database dump would silently omit any other consumer's data sharing the same cluster. A future restore workflow (see below) inherits this granularity: restoring means restoring the whole cluster, not one consumer's logical database in isolation.
 
+**Credentials.** `pg_dumpall` requires administrative access to the cluster (it reads role definitions and every database, not just one consumer's), so the backup process reuses the cluster's own administrative credential (Section 12.2) rather than a separate limited role — the same credential is deliberately not scoped down to read-only, since the planned future restore workflow (`pg_restore`/`psql` against the same cluster) needs write access anyway, and maintaining two separate cluster-wide credentials for backup and restore would add complexity without a real isolation benefit given both already require full administrative trust. Before each backup, the agent reads the cluster's administrative credential from Infisical (Section 12.2) and passes it to the `docker exec` invocation as an environment variable on the subprocess only — the same "subprocess environment only, never persisted or logged" pattern used for deploy secrets (Section 7.4, Section 15.4). The backup container never stores the credential between invocations.
+
 - Backup tooling lives in the backup container, not in the cluster container.
-- Enables a future restore workflow via the same container.
+- Enables a future restore workflow via the same container and the same administrative credential.
 - The backup container is deployed and bootstrapped by the agent (see Section 8.1) before any cluster backups can run, consistent with the agent-bootstrapped state store decision — the agent already owns bootstrapping Swarm infrastructure it depends on, so backup bootstrapping follows the same pattern.
 - When a new cluster is provisioned (Section 12.1), the agent attaches the backup container to that cluster's new network as part of the provisioning sequence.
 
@@ -873,6 +878,8 @@ The Docker socket proxy pattern (to restrict which API calls can be made via the
 ### 15.4 Secret Injection Security
 
 Resolved secrets are passed to `docker stack deploy` subprocesses via the subprocess environment only. They are not written to the manifest, to any temporary file, or to the state store. The agent does not log secret values. The resolved secret map is held in memory only for the duration of the deployment operation.
+
+The same rule applies to the cluster administrative credential passed to the backup container's `docker exec` invocation (Section 12.7): it is set on that subprocess's environment only, for the duration of the single backup command, and is never written to disk inside the backup container or logged.
 
 ---
 
