@@ -27,7 +27,7 @@ This document records implementation decisions for the Homestead platform and se
 | Log store | Phase 3; deferred |
 | Manifest format | Homestead YAML (two-tier: index + per-stack Docker Compose files) |
 | Docker Compose spec | Per-stack compose files conform to the Docker Compose specification |
-| Database management | Agent-managed database clusters, decoupled from stacks; top-level `database_clusters:` manifest section; agent owns the cluster container, network, and per-consumer credentials |
+| Database management | Agent-managed database clusters, decoupled from stacks; top-level `database_clusters:` manifest section; access (tiers + grants) declared entirely on the cluster entry, never on the service; agent owns the cluster container, network, and one credential per grantee |
 | Polling strategy | Fixed interval (default 60s, configurable) |
 | Deployment failure | Retry with exponential backoff; N attempts (default 3, configurable) |
 | Backup storage | Local attached storage |
@@ -349,7 +349,7 @@ Secrets are held in memory only for the duration of the deployment operation and
 
 ### 7.3 Secret Writing
 
-The Infisical implementation also satisfies `SecretProvider.SetSecret()` (Section 5.1), used exclusively by database cluster credential provisioning (Section 12.2). Two kinds of generated credential are written to a dedicated Infisical project (e.g. `homestead-databases`): each cluster's own administrative credential, keyed by cluster name (e.g. `MYAPP_POSTGRES_ADMIN_URL`), and each per-consumer database credential, keyed by cluster and consumer service name (e.g. `MYAPP_POSTGRES_API_DATABASE_URL`). Per-consumer credentials are read back through the normal `GetSecrets()` path at deploy time like any other declared secret; the administrative credential is read back only by the agent's own cluster-provisioning and backup code paths (Section 12.2, Section 12.7) and is never returned to a consumer's `GetSecrets()` call. The agent never writes to the `secret_project` a service declares for its own manifest-authored secrets — only to the dedicated database-credentials project it manages itself.
+The Infisical implementation also satisfies `SecretProvider.SetSecret()` (Section 5.1), used exclusively by database cluster credential provisioning (Section 12.2). Two kinds of generated credential are written to a dedicated Infisical project (e.g. `homestead-databases`): each cluster's own administrative credential, keyed by cluster name (e.g. `MYAPP_POSTGRES_ADMIN_URL`), and one credential per `(cluster, database, grantee)` triple, keyed by cluster, database, and grantee service name (e.g. `MYAPP_POSTGRES_MYAPP_API_DATABASE_URL`). Grantee credentials are read back through the normal `GetSecrets()` path at deploy time like any other declared secret; the administrative credential is read back only by the agent's own cluster-provisioning and backup code paths (Section 12.2, Section 12.7) and is never returned to a consumer's `GetSecrets()` call. The agent never writes to the `secret_project` a service declares for its own manifest-authored secrets — only to the dedicated database-credentials project it manages itself.
 
 ### 7.4 Secret Injection Model
 
@@ -458,7 +458,7 @@ config-repo/
 
 ### 9.2 Manifest Schema
 
-Database **clusters** are declared in a top-level `database_clusters:` section, independent of any stack. A cluster is a single running database engine instance (one container, one running `postgres` process) that may hold **more than one** logical database inside it — one per consuming service, provisioned automatically (Section 12.2). A cluster is a fully agent-managed resource — there is no corresponding entry in any Compose file. App services declare which clusters they depend on via a `database_clusters:` list on the service; the agent provisions a dedicated logical database inside that cluster for each declaring consumer. See Section 12 for the full database cluster management model.
+Database **clusters** are declared in a top-level `database_clusters:` section, independent of any stack. A cluster is a single running database engine instance (one container, one running `postgres` process) that may hold **more than one** logical database inside it. Each logical database explicitly lists the `stack/service` consumers granted access to it and what permission tier each gets — access is declared entirely on the cluster side; **app services never declare a database dependency on their own manifest entry**. A cluster is a fully agent-managed resource — there is no corresponding entry in any Compose file. See Section 12 for the full database cluster management model.
 
 ```yaml
 version: "1"
@@ -467,6 +467,16 @@ database_clusters:
   - name: myapp-postgres                # unique cluster identifier
     engine: postgres
     version: "16"
+    databases:
+      - name: myapp                     # logical database name, unique within the cluster
+        access:
+          - tier: owner                 # exactly one owner grant per database
+            grants:
+              - myapp/api                # <stack>/<service>
+          - tier: read_only
+            grants:
+              - analytics/reporting
+              - monitoring/grafana
     backup:
       schedule: "0 2 * * *"             # cron expression (UTC)
       destination: /mnt/backup/myapp-postgres
@@ -481,8 +491,14 @@ stacks:
         secret_project: myapp-prod     # Infisical project reference
         secrets:
           - API_KEY                    # env var names to fetch from secret provider
-        database_clusters:
-          - myapp-postgres             # injects a generated DATABASE_URL for a dedicated database in this cluster
+
+  - name: analytics
+    compose: stacks/analytics.yml
+    services:
+      reporting:
+        type: application
+        secret_project: analytics-prod
+        secrets: []
 
   - name: monitoring
     compose: stacks/monitoring.yml
@@ -496,13 +512,15 @@ stacks:
 
 **Field notes:**
 
-- `database_clusters[].name` is the unique cluster identifier, referenced by consuming services. Must be unique across the whole manifest (not just within a stack). One cluster can be depended on by any number of services — each gets its own logical database and credential inside that same cluster (Section 12.2), not a separate cluster.
+- `database_clusters[].name` is the unique cluster identifier. Must be unique across the whole manifest (not just within a stack).
 - `database_clusters[].engine` / `version` select the agent's built-in provisioning template (Section 12.1). `postgres` / `16` is the only supported combination in Phase 1.
-- `database_clusters[].backup` follows the same shape as before, now attached to the cluster entry rather than a service. Backups operate at cluster granularity (Section 12.5) — one backup captures every logical database in the cluster, not just one consumer's.
+- `database_clusters[].databases[].name` is a logical database within the cluster, unique within that cluster (not across the whole manifest — `myapp-postgres/myapp` and `other-cluster/myapp` are both valid and distinct).
+- `database_clusters[].databases[].access` is a list of permission tiers, each with a `tier` (`owner | read_write | read_only`) and a `grants` list of `<stack>/<service>` references. See Section 12.2 for what each tier grants and why access lives here instead of on the service.
+- `database_clusters[].backup` follows the same shape as before, attached to the cluster entry. Backups operate at cluster granularity (Section 12.5) — one backup captures every logical database in the cluster, not just one consumer's.
 - `name` (stack) becomes the Docker Swarm stack name. Must be a valid Swarm stack name (alphanumeric, hyphens, underscores).
 - `service` keys must exactly match service names in the referenced compose file.
 - `type: application` is now the only service type — `type: database` no longer exists (see Section 12).
-- A service's `database_clusters:` list names one or more entries from the top-level `database_clusters:` section. For each, the agent injects a generated `<CLUSTER_NAME>_DATABASE_URL`-style env var pointing at that service's own dedicated logical database within the named cluster (Section 12.2) — the service's Compose file only needs to declare that it expects the env var, with no host, port, or credential wiring of its own.
+- A service's Compose file declares the env var it expects (Section 9.3) but the manifest's service entry itself has no database-related field at all — the agent determines what to inject by scanning `database_clusters[].databases[].access[].grants` for that `stack/service` at deploy time (Section 12.2), not by anything declared on the service.
 - `secret_project` can be set at the service level. A stack-level default may be added in a future schema version.
 - `backup.destination` is a path on the host, expected to be a mounted external storage volume.
 - `backup.schedule` follows standard cron syntax. The agent validates the expression on startup.
@@ -519,7 +537,7 @@ services:
   api:
     image: myrepo/api:1.2.3
     environment:
-      - MYAPP_POSTGRES_DATABASE_URL   # injected by the agent; not declared elsewhere in this file
+      - MYAPP_POSTGRES_MYAPP_DATABASE_URL   # injected by the agent; not declared elsewhere in this file
       - API_KEY
     ports:
       - "8080:8080"
@@ -547,8 +565,10 @@ On each manifest fetch, the agent validates:
 
 - All referenced compose file paths exist in the config repo.
 - Every service key in the manifest matches a service name in the corresponding compose file.
-- Every cluster name referenced in a service's `database_clusters:` list exists in the top-level `database_clusters:` section.
-- No two clusters share the same `name`; no two stacks share the same `name`.
+- Every `<stack>/<service>` reference in a `database_clusters[].databases[].access[].grants` list refers to a service that actually exists in `stacks:`.
+- Every `database_clusters[].databases[]` entry has exactly one `access` entry with `tier: owner`, and that entry's `grants` list has exactly one member (Postgres requires exactly one owning role per database).
+- No `<stack>/<service>` reference appears more than once across all `access` entries for the same database (a service can only hold one permission tier on a given database — ambiguous otherwise, since injection produces one env var per database, not one per tier).
+- No two clusters share the same `name`; no two databases within the same cluster share the same `name`; no two stacks share the same `name`.
 - All `backup.schedule` values are valid cron expressions.
 
 Validation failures are written as a `pipeline_event` with `event_type: manifest_validation_failed` and the polling loop continues on the last valid manifest.
@@ -638,10 +658,10 @@ A stack is considered changed if any of the following differ from the last deplo
 
 - Any service's image tag.
 - Any service's secret key list.
-- Any service's `database_clusters:` list.
+- Whether this `stack/service` appears in any `database_clusters[].databases[].access[].grants` list, or in a different access tier than before — computed by scanning the cluster definitions for this stack/service, not from anything on the service's own manifest entry (Section 9.2).
 - The compose file content hash (computed independently from the manifest hash).
 
-A cluster is considered changed if it is newly added or removed from `database_clusters:` (Section 12.4); an in-place change to an existing cluster's `engine` or `version` is not yet handled (Section 19, Open Question 2).
+A cluster is considered changed if it is newly added or removed from `database_clusters:`, or if its `databases[]` or `access[]` content differs from the last deployed state (Section 12.4); an in-place change to an existing cluster's `engine` or `version` is not yet handled (Section 19, Open Question 2).
 
 The manifest hash (git commit SHA) is stored in the state store after a successful deployment. On agent restart, the last-deployed hash is read from the state store, not from in-memory state.
 
@@ -651,9 +671,9 @@ For each changed stack, the agent executes the following sequence, recording a `
 
 ```
 1.  RecordDeployment(status=pending)
-2.  For each service in the stack with a non-empty `database_clusters:` list:
-    a. Ensure each named cluster exists and is healthy (see Section 12.1) — abort if not
-    b. Ensure a dedicated logical database and credential exist for each (cluster, service) pair, provisioning if needed (see Section 12.2)
+2.  For each service in the stack granted access to at least one database (found by scanning database_clusters[].databases[].access[].grants for this stack/service, Section 12.2):
+    a. Ensure each granting cluster exists and is healthy (see Section 12.1) — abort if not
+    b. Ensure a dedicated role and credential exist for each (cluster, database, service) grant, provisioning if needed (see Section 12.2)
     c. Generate the network-attachment Compose overlay for this stack (see Section 12.3)
 3.  GetSecrets for all services in the stack (includes injected database credentials, Section 12.2)
 4.  Execute `docker stack deploy` with the operator's compose file plus any generated overlay
@@ -661,7 +681,7 @@ For each changed stack, the agent executes the following sequence, recording a `
 6.  UpdateDeployment(status=succeeded) + UpdateServiceState
 ```
 
-If any step fails, the deployment moves to the retry logic (Section 11.4). Steps 2a–2c are run in order and must all succeed before any Docker operation is attempted on the stack itself. Cluster *provisioning* (creating a new cluster container) and *pre-deploy backup* happen as part of the cluster's own deployment sequence (Section 12.1, Section 12.5), triggered independently when `database_clusters:` changes — not as part of every app stack deploy.
+If any step fails, the deployment moves to the retry logic (Section 11.4). Steps 2a–2c are run in order and must all succeed before any Docker operation is attempted on the stack itself. Cluster and logical-database *provisioning* (creating a new cluster container, a new logical database, or a new grant) and *pre-deploy backup* happen as part of the cluster's own deployment sequence (Section 12.1, Section 12.5), triggered independently when `database_clusters:` changes — not as part of every app stack deploy. Step 2 above only ever *reads* already-provisioned credentials; it never provisions on the app-stack deploy path.
 
 ### 11.4 Failure Handling and Retry
 
@@ -736,13 +756,13 @@ When the polling loop detects a manifest change, it rebuilds the backup schedule
 
 ## 12. Database Cluster Management
 
-The unit the agent manages is a **database cluster** — a single running database engine instance (one container, one `postgres` process) — not a single logical database. A cluster commonly holds more than one logical database: the agent provisions one dedicated logical database inside the cluster per consuming service (Section 12.2), the same way a hand-run Postgres server hosts multiple `CREATE DATABASE`s side by side. Clusters are managed by the agent as a resource independent of any application stack. An operator declares intent in the manifest's top-level `database_clusters:` section (Section 9.2); the agent owns everything else — the cluster container, its network, its consumers' credentials, and its backups. No cluster ever appears in an operator-authored Compose file.
+The unit the agent manages is a **database cluster** — a single running database engine instance (one container, one `postgres` process) — not a single logical database. A cluster commonly holds more than one logical database, and each logical database can grant different services different levels of access to it. Both the set of logical databases and who can access them are declared entirely on the cluster's own manifest entry (Section 9.2) — **a service's manifest entry has no database-related field at all**; the agent determines what to provision, and later what to inject into which service, purely by reading the cluster definition. Clusters are managed by the agent as a resource independent of any application stack. The agent owns the cluster container, its network, its consumers' credentials, and its backups. No cluster ever appears in an operator-authored Compose file.
 
 ### 12.1 Provisioning Model
 
 Each `database_clusters:` entry is deployed by the agent as its own single-service Swarm stack, generated from a built-in template keyed by `engine`/`version` — not from any file in the config repo. The template defines the image, volume mount, and health check for that engine. Phase 1 supports a single template: `postgres` / `16`.
 
-Provisioning a new cluster entry follows a sequence structurally similar to an application deployment (Section 11.3), but triggered by a change to `database_clusters:` rather than `stacks:`:
+Provisioning a new cluster entry follows a sequence structurally similar to an application deployment (Section 11.3), but triggered by a change to `database_clusters:` rather than `stacks:`, and — critically — using only that cluster's own manifest entry as input. The agent never scans `stacks:` to figure out what to provision; every logical database and every grant it needs to create is already listed under `database_clusters[].databases[]` (Section 9.2):
 
 ```
 1. RecordDeployment(status=pending, stack_name="<cluster name>")
@@ -750,44 +770,53 @@ Provisioning a new cluster entry follows a sequence structurally similar to an a
 3. Execute `docker stack deploy` for the cluster's own single-service stack
 4. Poll Swarm until the container reaches desired replica count and health
 5. Generate the cluster's administrative credential and write it to Infisical (see Section 12.2)
-6. Proceed to per-consumer database and credential provisioning (Section 12.2) for any newly-declared consumers
+6. For each entry in this cluster's own `databases[]` list, provision the logical database and its access tiers (see Section 12.2) — reading only this cluster's manifest entry, nothing else
 7. UpdateDeployment(status=succeeded) + UpdateServiceState
 ```
 
-Each cluster entry has its own per-name deployment lock, following the same per-stack mutex pattern used for application stacks (Section 11.5) — a cluster's own provisioning and any database-provisioning work for its consumers cannot run concurrently.
+Each cluster entry has its own per-name deployment lock, following the same per-stack mutex pattern used for application stacks (Section 11.5) — a cluster's own provisioning and any database-provisioning work for its logical databases cannot run concurrently.
 
-### 12.2 Per-Consumer Database and Credential Provisioning
+### 12.2 Logical Database, Access Tier, and Credential Provisioning
 
-**Administrative credential.** At cluster provisioning time (Section 12.1, step 5), the agent generates the cluster's own administrative (superuser) credential and writes it to Infisical via `SecretProvider.SetSecret()`, under the dedicated `homestead-databases` project, keyed by cluster name (e.g. `MYAPP_POSTGRES_ADMIN_URL`). This is a durable credential, not held only in agent memory — the agent must be able to re-authenticate as admin against a cluster after its own restart, both to provision new consumers (below) and to run backups (Section 12.7). It is never written into any consumer's `GetSecrets()` response and never injected into any application container — the only readers of this key are the agent's own database-provisioning and backup code paths.
+**Administrative credential.** At cluster provisioning time (Section 12.1, step 5), the agent generates the cluster's own administrative (superuser) credential and writes it to Infisical via `SecretProvider.SetSecret()`, under the dedicated `homestead-databases` project, keyed by cluster name (e.g. `MYAPP_POSTGRES_ADMIN_URL`). This is a durable credential, not held only in agent memory — the agent must be able to re-authenticate as admin against a cluster after its own restart, both to provision logical databases (below) and to run backups (Section 12.7). It is never written into any consumer's `GetSecrets()` response and never injected into any application container — the only readers of this key are the agent's own database-provisioning and backup code paths.
 
-**Per-consumer database and credential.** The first time a service declares a dependency on a cluster it has not previously depended on, the agent provisions a dedicated logical database and a scoped credential for that (cluster, consumer) pair — the consumer never sees or shares the cluster's other logical databases, and never receives the cluster's administrative credential:
+**Logical database and access tiers.** For each `databases[]` entry on the cluster (Section 9.2), the agent, using the administrative credential:
 
-1. Connect to the cluster using the administrative credential above (read back from Infisical).
-2. Create a role and a logical database scoped to the consumer (for Postgres: `CREATE ROLE <consumer>_role WITH PASSWORD '<generated>'; CREATE DATABASE <consumer>_db OWNER <consumer>_role;`). This is one of potentially several logical databases living inside the same cluster container.
-3. Write the resulting connection string to Infisical via `SecretProvider.SetSecret()`, under the same `homestead-databases` project, keyed by cluster and consumer name.
-4. On every subsequent deploy of the consuming service, the agent reads this credential back via the normal `GetSecrets()` path and injects it as `<CLUSTER_NAME>_DATABASE_URL` (env var name derived from the cluster's manifest name, upper-cased) into the consumer's container — the same injection mechanism used for manifest-declared secrets (Section 7.4). The connection string points at the consumer's own logical database within the cluster, not the cluster's default database.
+1. Creates the logical database, owned by a role generated for the single `tier: owner` grantee (Postgres requires exactly one owning role — enforced by validation, Section 9.4): `CREATE ROLE <owner-role> WITH PASSWORD '<generated>' LOGIN; CREATE DATABASE <database> OWNER <owner-role>;`.
+2. For every other `access` entry (`tier: read_write` or `tier: read_only`) and every `<stack>/<service>` in that tier's `grants` list, creates one dedicated role per grantee — never one shared role per tier — and applies that tier's grant set:
+   - `read_write`: `CREATE ROLE <role> WITH PASSWORD '<generated>' LOGIN; GRANT CONNECT ON DATABASE <database> TO <role>; GRANT USAGE ON SCHEMA public TO <role>; GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO <role>; ALTER DEFAULT PRIVILEGES FOR ROLE <owner-role> IN SCHEMA public GRANT SELECT, INSERT, UPDATE, DELETE ON TABLES TO <role>;` (the `ALTER DEFAULT PRIVILEGES` clause ensures tables the owner creates later are automatically covered, without the agent re-running grants on every schema change).
+   - `read_only`: identical, but every grant is `SELECT` only.
+3. Writes each generated credential's connection string to Infisical via `SecretProvider.SetSecret()`, under the `homestead-databases` project, keyed by cluster, database, and grantee — one entry per `(cluster, database, stack/service)` triple. Every grantee gets its own distinct role and credential, even when two grantees share the same tier on the same database — a service's access can be revoked or rotated without touching any other service's credential (Section 12.4).
 
-Provisioning happens once per (cluster, consumer) pair, not on every deploy — the agent checks whether the credential already exists in Infisical before generating a new logical database and role, so redeploying a service does not rotate its database credential or create a duplicate logical database.
+**Injection.** Provisioning is driven entirely by the cluster's own manifest entry, but *injecting* a credential into a running service still requires knowing which credentials a given service needs. At deploy time (Section 11.3), for the stack/service being deployed, the agent scans the already-parsed manifest's `database_clusters[].databases[].access[].grants` for any entry naming that `stack/service` — this is an in-memory lookup over data the agent already holds, not a re-scan of `stacks:` during cluster provisioning, so it doesn't reintroduce the coupling Section 12.1 avoids. For each match, the agent reads the corresponding credential back from Infisical via the normal `GetSecrets()` path and injects it as `<CLUSTER_NAME>_<DATABASE_NAME>_DATABASE_URL` into the consumer's container — the same injection mechanism used for manifest-declared secrets (Section 7.4).
+
+Provisioning happens once per `(cluster, database, grantee)` triple, not on every deploy — the agent checks whether the credential already exists in Infisical before generating a new role, so redeploying a service does not rotate its credential or create a duplicate role.
 
 ### 12.3 Network Attachment
 
 The agent creates one dedicated external Docker network per cluster, named `homestead_cluster_<cluster-name>` (e.g. `homestead_cluster_myapp-postgres`), created when the cluster is first provisioned (Section 12.1). This network is never referenced in any operator-authored Compose file.
 
-At deploy time, for each service in a stack with a non-empty `database_clusters:` list, the agent generates a Compose overlay fragment attaching that service to the network of each cluster it depends on, and passes it as an additional `--compose-file` to `docker stack deploy` (Section 10.2) layered on top of the operator's own compose file. The overlay contains only `networks:` entries — the operator's compose file remains standard, unmodified Docker Compose with no homestead-specific content anywhere in the config repo.
+At deploy time, for each service granted access to at least one database in a cluster (i.e., named in that cluster's `access[].grants`, Section 9.2), the agent generates a Compose overlay fragment attaching that service to the network of each cluster it was granted access to, and passes it as an additional `--compose-file` to `docker stack deploy` (Section 10.2) layered on top of the operator's own compose file. The overlay contains only `networks:` entries — the operator's compose file remains standard, unmodified Docker Compose with no homestead-specific content anywhere in the config repo.
 
 This supersedes the per-stack `internal` network model's involvement with clusters entirely (Section 13.1 remains for app-to-app communication within a stack) and replaces the previous shared `homestead_backup` network's role in cluster connectivity (Section 13.3, revised below).
 
 ### 12.4 Lifecycle: Change Detection and Removal
 
-The agent diffs `database_clusters:` on each manifest change using the same mechanism used for `stacks:` (Section 11.2): a new entry triggers provisioning (Section 12.1); a change to an existing entry's `engine` or `version` is not supported in Phase 1 — see Section 19, Open Question 2.
+The agent diffs `database_clusters:` on each manifest change using the same mechanism used for `stacks:` (Section 11.2), at three levels of granularity — cluster, logical database, and individual grant — each with different destructiveness:
 
-When a cluster entry is removed from the manifest, the agent:
+**Cluster removal.** When an entire `database_clusters:` entry is removed from the manifest, the agent:
 
-1. Runs a final backup of the entire cluster (`backup_type: pre-deploy`, same mechanism as Section 12.6) — this captures every logical database in the cluster, not just one consumer's.
+1. Runs a final backup of the entire cluster (`backup_type: pre-deploy`, same mechanism as Section 12.6) — this captures every logical database in the cluster, not just one.
 2. Stops the cluster's container.
 3. Removes the container's volume.
 
-This is a deliberately destructive operation — removing a `database_clusters:` entry deletes every logical database in that cluster after one last backup, including any consumers' data. Operators must treat manifest removal of a cluster as equivalent to tearing down the entire database server, not as merely undeploying it. There is currently no way to remove a single consumer's logical database from a cluster without removing the whole cluster — see Section 19 if per-consumer teardown becomes a real need.
+This is a deliberately destructive operation — removing a `database_clusters:` entry deletes every logical database in that cluster after one last backup, including every grantee's access to it. Operators must treat manifest removal of a cluster as equivalent to tearing down the entire database server, not as merely undeploying it.
+
+**Logical database removal.** When one `databases[]` entry is removed from a cluster's manifest entry while the cluster itself remains, the agent runs a final backup of the *whole cluster* (a single-database backup isn't possible — Section 12.7 — so removing one database still triggers a full cluster backup as its safety net), then drops just that logical database (`DROP DATABASE`) and every role that was scoped to it. The rest of the cluster, and its other logical databases, are untouched. This is the mechanism that resolves what was Open Question 3 in Section 19 — per-consumer teardown no longer requires removing the whole cluster, because logical databases are now explicit, individually-addressable manifest entries rather than something implicitly created per consumer.
+
+**Grant revocation.** When a single `<stack>/<service>` entry is removed from an `access[].grants` list (while the database and its other grants remain), the agent runs `REVOKE` and `DROP ROLE` for that one grantee's role, and removes the corresponding credential from Infisical. This is **not** backup-gated — revoking a grant does not touch any data, only access, so there is no data-loss risk to guard against. This can happen as part of the same manifest-change cycle that provisions new grants (Section 12.1 step 6), without waiting for a scheduled backup window.
+
+A change to an existing cluster entry's `engine` or `version` is not supported in Phase 1 — see Section 19, Open Question 2.
 
 ### 12.5 Pre-Deploy Backup
 
@@ -1005,15 +1034,17 @@ A flat structure (single manifest embedding all compose content) was rejected be
 
 ### 18.8 Database Management Model — Agent-managed clusters, decoupled from stacks
 
-**Selected:** Database **clusters** (not individual logical databases) are declared in a top-level `database_clusters:` manifest section, fully independent of stacks. Each cluster is a single agent-managed container that can host multiple logical databases — one per consuming service. The agent provisions the cluster container, its network, and a dedicated logical database and credential per consumer; consuming services declare a dependency via `database_clusters:` and receive an injected connection string scoped to their own logical database. See Section 12 for the full design. This decision supersedes an earlier iteration of this document, which co-located database services inside the same stack compose file as their consuming app (service-level `type: database` metadata, shared `homestead_backup` network for all database traffic), and an intermediate iteration that modeled the manifest's unit as a single "database" rather than a cluster capable of holding several.
+**Selected:** Database **clusters** (not individual logical databases) are declared in a top-level `database_clusters:` manifest section, fully independent of stacks. Each cluster is a single agent-managed container that can host multiple named logical databases, each of which explicitly lists its own `access` tiers (`owner | read_write | read_only`) and the `<stack>/<service>` grantees for each — access is declared entirely on the cluster's manifest entry, never on the service's. The agent provisions the cluster container, its network, and a dedicated role and credential per grantee; consuming services declare nothing and receive an injected connection string scoped to whichever logical database(s) grant them access. See Section 12 for the full design. This decision supersedes an earlier iteration of this document, which co-located database services inside the same stack compose file as their consuming app (service-level `type: database` metadata, shared `homestead_backup` network for all database traffic), an intermediate iteration that modeled the manifest's unit as a single "database" rather than a cluster capable of holding several, and a second intermediate iteration where each service declared its own `database_clusters:` dependency and implicitly received a private logical database with no way to express shared or tiered access.
 
 | Alternative | Reason rejected |
 |---|---|
 | Manifest unit is a single logical database, not a cluster (intermediate iteration) | Blurred the distinction between the container/engine instance the agent actually provisions and the logical databases living inside it. Made it ambiguous whether two services declaring the same manifest entry would share one database (data leakage) or get separate containers (resource waste) — modeling the cluster as the provisioned unit and the logical database as a per-consumer detail inside it resolves the ambiguity and matches how a hand-run database server actually works. |
+| Service declares its own dependency, one implicit private database per consumer (second intermediate iteration) | Worked fine as long as every consumer wanted an isolated private database, but had no way to express a real requirement: multiple services (e.g. a primary app and a read-only reporting/analytics service) sharing access to the *same* logical database at different permission levels. Bolting shared access onto a service-declares-dependency model would have meant either duplicating role/permission metadata across every consuming service's entry, or introducing a second, cluster-side mechanism anyway — simpler to make the cluster's manifest entry authoritative for access from the start. |
 | Service-level metadata, mixed stacks (previous decision) | Operators had to hand-author the database's Compose service block (image, volume, env vars) themselves, and every stack needing a database had to be structured with the database co-located in the same file. This directly conflicted with the goal of consumers never having to configure a database container — provisioning, credentials, and network wiring all had to be hand-written per stack. |
 | `type` field as a Docker Compose extension | Would require homestead-specific extensions inside compose files, violating the requirement to use standard Docker Compose spec. |
 | Separate stacks for app and database, still operator-authored | Clean agent logic (stack-level typing) but still requires operators to hand-author a full database Compose file and manage an external app-to-db network per pairing themselves — solves the co-location problem but not the "consumers shouldn't configure database containers" goal. |
 | One dedicated cluster container per consumer (no multi-tenant clusters) | Simpler credential model (no per-consumer logical database inside a shared container) and stronger isolation, but multiplies the number of running database containers 1:1 with consumers, which is wasteful for a home-lab host with limited resources. Rejected in favor of one cluster serving many consumers via separate logical databases, matching the earlier "one dedicated container per app" decision at the cluster level, not the logical-database level. |
+| One shared credential per access tier, instead of one per grantee | Fewer roles to create and manage, but revoking or rotating one service's access would require rotating a credential every other service on that tier also depends on, and Postgres logs/audit trails couldn't distinguish which service made a given query. Rejected in favor of one dedicated role per `(cluster, database, grantee)` triple — more roles, but each is independently revocable and auditable, consistent with how per-consumer credentials already worked before tiers existed. |
 
 ### 18.9 Secret Provider — Infisical (self-hosted)
 
@@ -1121,4 +1152,3 @@ The CLI approach delegates all stack reconciliation logic to a well-tested imple
 |---|---|---|
 | 1 | What S3-compatible or remote backup destination, if any, should be supported alongside local storage in a future phase? (Local-only is confirmed for Phase 1.) | Phase 2+ backup |
 | 2 | How should the agent handle an in-place `engine` or `version` change to an existing `database_clusters:` entry (Section 12.4)? No migration path is defined in Phase 1 — the agent's current behavior for this case is undefined and needs a decision before it can be relied upon. | Phase 1 database cluster management, non-blocking for initial implementation of net-new clusters |
-| 3 | Should there be a way to remove a single consumer's logical database from a cluster (Section 12.4) without tearing down the whole cluster and every other consumer's data with it? Not needed for Phase 1 but likely to come up as soon as more than one service shares a cluster. | Phase 1+ database cluster management, non-blocking |

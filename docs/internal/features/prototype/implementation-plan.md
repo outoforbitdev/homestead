@@ -84,7 +84,7 @@ Everything in this plan is Phase 1 scope (Section 17). Phase 2 (frontend portal)
 - Git implementation of `ConfigProvider.Fetch` (Section 6.1): clone-if-absent, `git fetch`, SHA comparison, checkout, parse `manifest.yml`.
 - SSH key auth (Section 6.2) — HTTPS/PAT alternative can wait for a later milestone unless immediately needed.
 - Dependency validation on startup (Section 6.3): `git` binary present, SSH key present with correct permissions, remote reachable via `git ls-remote`, local clone path writable.
-- Full `Manifest` struct covering both `stacks:` and `database_clusters:` (Section 9.2), even though nothing acts on `database_clusters:` yet — the schema needs to be complete and stable now so later milestones aren't retrofitting parser changes.
+- Full `Manifest` struct covering both `stacks:` and `database_clusters:` (Section 9.2), including the nested `databases[].access[]` tier/grant structure, even though nothing acts on it yet — the schema needs to be complete and stable now so later milestones aren't retrofitting parser changes. Note there is no database-related field on the service struct at all — access is declared entirely on the cluster side.
 - Section 9.4 validation rules, writing `manifest_validation_failed` pipeline events... to logs for now (state store doesn't exist until Milestone 4 — use structured stdout logging as a stand-in, and note in that milestone's TDD plan that this call site gets rewired to `StateStore.RecordEvent` once Milestone 4 lands).
 - Wire the polling loop (Section 11.1) to call `Fetch` on `poll_interval`, log "manifest unchanged" or "manifest changed: `<hash>`, N stacks, M clusters" — no deployment action yet.
 
@@ -177,7 +177,7 @@ Everything in this plan is Phase 1 scope (Section 17). Phase 2 (frontend portal)
 
 **Depends on:** Milestones 2 (manifest/change detection), 4 (state recording), 5 (secrets), 6 (Docker/Swarm).
 
-**Design doc sections:** 9.3 (stack compose files — the no-database example), 10.2–10.4 (stack deployment via CLI, rolling updates, health checks), 11.2 (change detection — stack portion: image tag, secret key list; the `database_clusters:` list portion of change detection is added in Milestone 9), 11.3 (deployment sequence — skip steps 2a–2c, which are added in Milestone 9), 11.4 (retry/backoff), 11.5 (concurrency model — polling loop and per-stack deployment lock only; backup/cluster mutex sections come in Milestones 8–10).
+**Design doc sections:** 9.3 (stack compose files — the no-database example), 10.2–10.4 (stack deployment via CLI, rolling updates, health checks), 11.2 (change detection — stack portion: image tag, secret key list; the grant-scanning portion of change detection is added in Milestone 9), 11.3 (deployment sequence — skip steps 2a–2c, which are added in Milestone 9), 11.4 (retry/backoff), 11.5 (concurrency model — polling loop and per-stack deployment lock only; backup/cluster mutex sections come in Milestones 8–10).
 
 **Primary packages:** `internal/deployment`, extends `internal/agent` (polling loop now dispatches real deployments instead of just logging).
 
@@ -187,49 +187,50 @@ Everything in this plan is Phase 1 scope (Section 17). Phase 2 (frontend portal)
 - Retry with exponential backoff (Section 11.4) on failure.
 - Per-stack deployment lock via `sync.Map` (Section 11.5, polling loop + per-stack lock subsections only).
 
-**Acceptance criteria:** Add a real application stack (no `database_clusters:`) to `stacks/dev/` in the Milestone 0 repo, matching the Section 9.3 example shape. Push it, confirm the agent deploys it within one poll interval and `docker service ls` shows it running and healthy. Push a new image tag and confirm a rolling update happens (`docker service ps` shows `start-first` ordering). Push a manifest change pointing at a nonexistent image tag and confirm the agent retries per the documented backoff schedule, then marks the deployment `failed` in the state store without blocking other stacks.
+**Acceptance criteria:** Add a real application stack (not named in any `database_clusters[].databases[].access[].grants`) to `stacks/dev/` in the Milestone 0 repo, matching the Section 9.3 example shape. Push it, confirm the agent deploys it within one poll interval and `docker service ls` shows it running and healthy. Push a new image tag and confirm a rolling update happens (`docker service ps` shows `start-first` ordering). Push a manifest change pointing at a nonexistent image tag and confirm the agent retries per the documented backoff schedule, then marks the deployment `failed` in the state store without blocking other stacks.
 
 ---
 
-## Milestone 8: Database Cluster Provisioning
+## Milestone 8: Database Cluster, Logical Database, and Access Provisioning
 
-**Goal:** The agent can provision a database cluster container from the manifest — no consumers can connect yet, but the cluster itself is real, running, agent-managed infrastructure.
+**Goal:** The agent can provision a database cluster container, every logical database declared on it, and every access-tier role and credential those databases grant — entirely from the cluster's own manifest entry. No application stack can consume any of this yet, but everything the cluster owns is fully provisioned, self-contained infrastructure by the end of this milestone.
 
-**Depends on:** Milestone 6 (Docker/Swarm), Milestone 7's deployment-sequence pattern (cluster provisioning structurally mirrors it).
+**Depends on:** Milestone 6 (Docker/Swarm), Milestone 7's deployment-sequence pattern (cluster provisioning structurally mirrors it), Milestone 5's `SetSecret` (credential storage — pulled forward from what was a separate step in the old model, since provisioning is now fully self-contained within cluster deployment).
 
-**Design doc sections:** 12 opening (cluster vs. logical database framing), 12.1 (provisioning model — Postgres/16 template only), 12.3 (network attachment — cluster network creation only; per-consumer overlay generation is Milestone 9), 11.2/11.5 (extend change detection and the concurrency model to cover `database_clusters:` as a diffed, independently-locked entity, per-cluster mutex).
+**Design doc sections:** 12 opening (cluster vs. logical database framing, access declared entirely on the cluster side), 12.1 (provisioning model — Postgres/16 template, and the full 7-step sequence including admin credential generation and per-database/per-grant provisioning), 12.2 (administrative credential; logical database and access tier provisioning — the `owner`/`read_write`/`read_only` → SQL mapping), 12.3 (network creation only — the Compose overlay that *attaches* a consuming stack is Milestone 9), 11.2/11.5 (extend change detection and the concurrency model to cover `database_clusters:` — including its nested `databases[]`/`access[]` content, not just presence/absence — as a diffed, independently-locked entity, per-cluster mutex).
 
-**Primary packages:** `internal/deployment` (extends to cover cluster provisioning), new `internal/database` package for cluster templates.
+**Primary packages:** `internal/deployment` (extends to cover cluster provisioning), new `internal/database` package for cluster templates, role/permission-tier SQL generation, and credential provisioning.
 
 **Work:**
 - `postgres`/`16` provisioning template (image, volume mount, health check).
-- Cluster deployment sequence (Section 12.1) minus step 5 (admin credential — that's Milestone 9, alongside per-consumer provisioning, since both need `SetSecret`).
+- Full cluster deployment sequence (Section 12.1, all 7 steps): container deploy, admin credential generation + `SetSecret` write keyed by cluster name, then — reading only this cluster's own `databases[]` list — for each logical database: create it with its one `owner` role, then for every other tier's grantee, create a dedicated role with that tier's grant set (`read_write`/`read_only` SQL per Section 12.2) and `SetSecret`-write its credential, keyed by cluster/database/grantee. All of this is driven solely by the cluster's manifest entry — no scan of `stacks:` at any point in this milestone.
 - Per-cluster network creation, named `homestead_cluster_<name>` (Section 12.3, creation only — attachment to consumer stacks is Milestone 9).
 - Per-cluster deployment lock, structurally identical to the per-stack lock from Milestone 7 but keyed by cluster name (Section 11.5).
-- Extend `database_clusters:` change detection (Section 11.2).
+- Extend `database_clusters:` change detection to cover changes to `databases[]` and `access[]` content, not just whole-cluster add/remove (Section 11.2).
+- Idempotency: redeploying the same cluster entry does not regenerate credentials or recreate roles/databases that already exist (Section 12.2's "provisioning happens once per triple" rule).
 
-**Acceptance criteria:** Add a `database_clusters:` entry to `manifest.yml` in the Milestone 0 repo. Confirm the agent provisions a running, healthy Postgres 16 container within one poll interval, and `docker network ls` shows `homestead_cluster_<name>` created. No application stack can reach it yet — that's expected at this milestone.
+**Acceptance criteria:** Add a `database_clusters:` entry to `manifest.yml` in the Milestone 0 repo with one logical database, an `owner` grant, and a `read_only` grant naming two different `stack/service` pairs (neither of which needs to exist as a real deployed stack yet for this milestone). Confirm the agent provisions a running, healthy Postgres 16 container within one poll interval, `docker network ls` shows `homestead_cluster_<name>` created, and `psql` as the generated admin credential (read from Infisical) shows the logical database exists with one owner role and one additional read-only role, each with a distinct generated password stored in Infisical. No application stack can reach any of this yet — that's expected at this milestone. Redeploy with no manifest change and confirm no roles are recreated and no passwords change.
 
 ---
 
-## Milestone 9: Per-Consumer Database, Credential, and Network Wiring
+## Milestone 9: Consumer Injection and Network Wiring
 
-**Goal:** An application service can declare a dependency on a database cluster and actually get a working, isolated connection to it — this is the milestone that makes database clusters useful, not just running.
+**Goal:** An application service named in a database's `access[].grants` actually receives a working, correctly-scoped connection to that database — this is the milestone that makes database clusters useful to a running app, not just provisioned.
 
-**Depends on:** Milestone 8 (cluster exists to connect to), Milestone 5's `SetSecret` (credential storage), Milestone 7 (deployment sequence to extend with the database-dependency steps).
+**Depends on:** Milestone 8 (clusters, databases, roles, and credentials already fully provisioned — this milestone only *consumes* them), Milestone 7 (deployment sequence to extend with the injection steps).
 
-**Design doc sections:** 12.1 step 5 (admin credential generation, now implemented), 12.2 (full section — admin credential and per-consumer provisioning), 12.3 (Compose overlay generation for network attachment, now implemented), 7.3 (`SetSecret` real usage), 11.3 steps 2a–2c (now implemented in the deployment sequence), 15.4's extension to backup credentials is not yet relevant here — that's Milestone 10.
+**Design doc sections:** 12.2's "Injection" subsection (the deploy-time reverse lookup over `database_clusters[].databases[].access[].grants` — an in-memory manifest scan, not a re-provisioning step), 12.3 (Compose overlay generation for network attachment, now implemented), 11.2 (change detection's grant-scanning portion, now implemented), 11.3 steps 2a–2c (now implemented in the deployment sequence — note step 2b is a defensive idempotent check, not primary provisioning, since Milestone 8 already provisions on the cluster's own deploy cycle).
 
-**Primary packages:** `internal/database` (extends with credential provisioning), `internal/deployment` (extends with the overlay-generation step).
+**Primary packages:** `internal/deployment` (extends with the reverse-lookup and overlay-generation steps).
 
 **Work:**
-- Cluster admin credential generation + `SetSecret` write, keyed by cluster name (Section 12.2).
-- Per-consumer role/database creation (`CREATE ROLE`/`CREATE DATABASE`) + `SetSecret` write, keyed by cluster and consumer (Section 12.2), idempotent on redeploy.
-- `<CLUSTER_NAME>_DATABASE_URL` injection into the consumer's container via the existing secret-injection path from Milestone 7.
-- Compose overlay generation for network attachment (Section 12.3) — a second `--compose-file` layered onto the operator's compose file at `docker stack deploy` time.
-- Deployment sequence steps 2a–2c now implemented (Section 11.3).
+- Deploy-time reverse lookup (Section 12.2): for the stack/service being deployed, scan the parsed manifest's `database_clusters[].databases[].access[].grants` for matches.
+- `<CLUSTER_NAME>_<DATABASE_NAME>_DATABASE_URL` injection into the consumer's container, for each match, via the existing secret-injection path from Milestone 7 (`GetSecrets` against the credential Milestone 8 already wrote to Infisical).
+- Compose overlay generation for network attachment (Section 12.3) — a second `--compose-file` layered onto the operator's compose file at `docker stack deploy` time, for every cluster the deploying stack has at least one grant against.
+- Deployment sequence steps 2a–2c now implemented (Section 11.3): 2a confirms the granting cluster is healthy, 2b is the idempotent existence check (real provisioning already happened in Milestone 8), 2c generates the overlay.
+- Grant-scanning change detection (Section 11.2): a stack redeploys if its set of grants, or the tier of any existing grant, changed since the last deploy.
 
-**Acceptance criteria:** Add a `database_clusters:` dependency to the application stack from Milestone 7, matching the Section 9.3 no-`postgres`-service example. Redeploy. Confirm: the app container has `<CLUSTER_NAME>_DATABASE_URL` set, the app can actually connect to its own logical database inside the cluster (not the cluster's default database), and `psql` as the cluster admin shows a dedicated role/database was created for this consumer. Redeploy again and confirm the credential and logical database are *not* recreated (idempotency).
+**Acceptance criteria:** Using the cluster provisioned in Milestone 8, deploy the two application stacks its `owner` and `read_only` grants name (matching the Section 9.3 no-`postgres`-service example — neither stack's Compose file or manifest entry has any database-related field). Confirm each container receives `<CLUSTER_NAME>_<DATABASE_NAME>_DATABASE_URL` set to its own role's credential, the owner service can write and the read-only service's writes are rejected by Postgres, and both are on the cluster's network. Redeploy either service and confirm its credential does not change. Remove the read-only grant from the manifest and confirm (Section 12.4) that service's role is revoked without any backup being triggered and without affecting the owner's access.
 
 ---
 
@@ -246,13 +247,13 @@ Everything in this plan is Phase 1 scope (Section 17). Phase 2 (frontend portal)
 **Work:**
 - Backup container deployment (manually provisioned for now, consistent with Milestone 4's "manual bootstrap first" pattern — Milestone 11 makes this agent-bootstrapped).
 - Backup container joins `homestead_backup` plus each per-cluster network as clusters are provisioned (retroactively wire this into Milestone 8's provisioning sequence).
-- Pre-deploy backup (`pg_dumpall`, Section 12.7) gating any cluster redeploy or removal, aborting on failure (Section 12.5).
+- Pre-deploy backup (`pg_dumpall`, Section 12.7) gating any cluster redeploy or destructive removal, aborting on failure (Section 12.5).
 - Volume validation before cluster redeploy (Section 12.6).
-- Cluster removal sequence: backup → stop → remove volume (Section 12.4) — this is a deliberately destructive path; test it against disposable data only.
+- Three-tier removal from Section 12.4: whole-cluster removal (backup → stop → remove volume, deliberately destructive); single logical-database removal (full-cluster backup as safety net, then `DROP DATABASE` for just that entry, cluster and other databases untouched); single grant revocation (no backup — `REVOKE`/`DROP ROLE` only, non-destructive to data, can happen on the same manifest-change cycle as Milestone 9's grant-scanning deploy). Test the destructive paths against disposable data only.
 - Scheduled backups via `robfig/cron`, per-cluster mutex coordination with in-progress deployments (Section 12.8, Section 11.5's backup/cluster interaction table), retention enforcement.
 - Backup file naming (`<cluster_name>_<timestamp>.sql.gz`) and `backup_records` writes.
 
-**Acceptance criteria:** Trigger a manual redeploy of the Milestone 9 cluster and confirm a pre-deploy backup file appears at the configured destination before the redeploy proceeds. Wait for a scheduled backup to fire per its cron expression and confirm the same. Remove the cluster's `database_clusters:` entry from the manifest on a disposable test cluster and confirm: a final backup is written, the container stops, and the volume is removed. Fire a scheduled backup while a redeploy is in progress and confirm it's skipped and recorded with reason `deployment_in_progress`.
+**Acceptance criteria:** Trigger a manual redeploy of the Milestone 8 cluster and confirm a pre-deploy backup file appears at the configured destination before the redeploy proceeds. Wait for a scheduled backup to fire per its cron expression and confirm the same. On a disposable test cluster with two logical databases, remove just one `databases[]` entry and confirm: a full-cluster backup is written, only that logical database is dropped, and the other database and the cluster container are untouched. Remove the cluster's entire `database_clusters:` entry on a separate disposable cluster and confirm: a final backup is written, the container stops, and the volume is removed. Fire a scheduled backup while a redeploy is in progress and confirm it's skipped and recorded with reason `deployment_in_progress`.
 
 ---
 
@@ -297,6 +298,6 @@ Section 14.1 (Phase 1 notification model: write to state store only) is not a se
 
 ## Explicitly Out of Scope for This Plan
 
-- **Section 19 open questions** (in-place cluster `engine`/`version` migration; per-consumer logical database removal without full cluster teardown; S3-compatible backup destinations) — no milestone above implements these. They remain open design questions, not deferred implementation work; resolve them in `technical-design.md` before scheduling implementation.
+- **Section 19 open questions** (in-place cluster `engine`/`version` migration; S3-compatible backup destinations) — no milestone above implements these. They remain open design questions, not deferred implementation work; resolve them in `technical-design.md` before scheduling implementation.
 - **Phase 2 (frontend portal), Phase 3 (log collection), Phase 4 (metrics), Phase 5 (multi-machine)** — separate roadmaps, written when Phase 1 is complete and in production.
 - **HTTPS/PAT Git authentication** (Section 6.2's alternative) — SSH is the Milestone 2 path; add HTTPS support only if an actual need arises.
