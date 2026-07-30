@@ -1,0 +1,74 @@
+package providers
+
+import (
+	"fmt"
+
+	configprovider "github.com/outoforbitdev/homestead/internal/providers/config"
+	"github.com/outoforbitdev/homestead/internal/providers/secret"
+	"github.com/outoforbitdev/homestead/internal/providers/state"
+)
+
+// ConfigProviderFactory constructs a ConfigProvider from its provider-specific
+// raw YAML config (the map under config_provider.<type> in agent.yml).
+type ConfigProviderFactory func(rawConfig map[string]interface{}) (configprovider.ConfigProvider, error)
+
+// SecretProviderFactory constructs a SecretProvider from its provider-specific raw config.
+type SecretProviderFactory func(rawConfig map[string]interface{}) (secret.SecretProvider, error)
+
+// StateStoreFactory constructs a StateStore from its provider-specific raw config.
+type StateStoreFactory func(rawConfig map[string]interface{}) (state.StateStore, error)
+
+// Registry selects and constructs provider implementations by the "type"
+// field in agent.yml (Section 5.2). Adding a new implementation requires
+// only registering a factory here, no changes to agent core logic.
+type Registry struct {
+	configProviders map[string]ConfigProviderFactory
+	secretProviders map[string]SecretProviderFactory
+	stateStores     map[string]StateStoreFactory
+}
+
+// NewRegistry returns an empty Registry. Later milestones call Register* on
+// it during startup before any New* constructor is used.
+func NewRegistry() *Registry {
+	return &Registry{
+		configProviders: make(map[string]ConfigProviderFactory),
+		secretProviders: make(map[string]SecretProviderFactory),
+		stateStores:     make(map[string]StateStoreFactory),
+	}
+}
+
+func (r *Registry) RegisterConfigProvider(providerType string, factory ConfigProviderFactory) {
+	r.configProviders[providerType] = factory
+}
+
+func (r *Registry) RegisterSecretProvider(providerType string, factory SecretProviderFactory) {
+	r.secretProviders[providerType] = factory
+}
+
+func (r *Registry) RegisterStateStore(providerType string, factory StateStoreFactory) {
+	r.stateStores[providerType] = factory
+}
+
+func (r *Registry) NewConfigProvider(providerType string, rawConfig map[string]interface{}) (configprovider.ConfigProvider, error) {
+	factory, ok := r.configProviders[providerType]
+	if !ok {
+		return nil, fmt.Errorf("no config provider registered for type %q", providerType)
+	}
+	return factory(rawConfig)
+}
+
+func (r *Registry) NewSecretProvider(providerType string, rawConfig map[string]interface{}) (secret.SecretProvider, error) {
+	factory, ok := r.secretProviders[providerType]
+	if !ok {
+		return nil, fmt.Errorf("no secret provider registered for type %q", providerType)
+	}
+	return factory(rawConfig)
+}
+
+func (r *Registry) NewStateStore(providerType string, rawConfig map[string]interface{}) (state.StateStore, error) {
+	factory, ok := r.stateStores[providerType]
+	if !ok {
+		return nil, fmt.Errorf("no state store registered for type %q", providerType)
+	}
+	return factory(rawConfig)
+}
