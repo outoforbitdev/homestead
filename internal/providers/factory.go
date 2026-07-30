@@ -37,18 +37,22 @@ func NewRegistry() *Registry {
 	}
 }
 
+// RegisterConfigProvider registers a factory for the given config provider type.
 func (r *Registry) RegisterConfigProvider(providerType string, factory ConfigProviderFactory) {
 	r.configProviders[providerType] = factory
 }
 
+// RegisterSecretProvider registers a factory for the given secret provider type.
 func (r *Registry) RegisterSecretProvider(providerType string, factory SecretProviderFactory) {
 	r.secretProviders[providerType] = factory
 }
 
+// RegisterStateStore registers a factory for the given state store type.
 func (r *Registry) RegisterStateStore(providerType string, factory StateStoreFactory) {
 	r.stateStores[providerType] = factory
 }
 
+// NewConfigProvider constructs a config provider using the factory registered for that type, returning an error if none is registered.
 func (r *Registry) NewConfigProvider(providerType string, rawConfig map[string]interface{}) (configprovider.ConfigProvider, error) {
 	factory, ok := r.configProviders[providerType]
 	if !ok {
@@ -57,6 +61,7 @@ func (r *Registry) NewConfigProvider(providerType string, rawConfig map[string]i
 	return factory(rawConfig)
 }
 
+// NewSecretProvider constructs a secret provider using the factory registered for that type, returning an error if none is registered.
 func (r *Registry) NewSecretProvider(providerType string, rawConfig map[string]interface{}) (secret.SecretProvider, error) {
 	factory, ok := r.secretProviders[providerType]
 	if !ok {
@@ -65,6 +70,7 @@ func (r *Registry) NewSecretProvider(providerType string, rawConfig map[string]i
 	return factory(rawConfig)
 }
 
+// NewStateStore constructs a state store using the factory registered for that type, returning an error if none is registered.
 func (r *Registry) NewStateStore(providerType string, rawConfig map[string]interface{}) (state.StateStore, error) {
 	factory, ok := r.stateStores[providerType]
 	if !ok {
