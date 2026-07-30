@@ -1,0 +1,15 @@
+[Unit]
+Description=Homestead Agent
+After=docker.service
+Requires=docker.service
+
+[Service]
+Type=simple
+User=homestead
+EnvironmentFile=/etc/homestead/secrets.env
+ExecStart=/usr/local/bin/homestead-agent -config /etc/homestead/agent.yml
+Restart=on-failure
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
