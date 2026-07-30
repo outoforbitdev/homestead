@@ -40,6 +40,7 @@ This document records implementation decisions for the Homestead platform and se
 | Git authentication | SSH key (recommended); HTTPS token supported |
 | Stack deploy method | `docker stack deploy` CLI for Phase 1; SDK Services API migration planned |
 | Health/status endpoint | Local HTTP server on `127.0.0.1:9090` (configurable); `/health` liveness, `/status` readiness detail |
+| Prod vs. dev review policy | Stack compose files split into `stacks/prod/` and `stacks/dev/`; CODEOWNERS gates `manifest.yml` and `stacks/prod/`, `stacks/dev/` is ungated. Agent has no concept of environment. |
 
 ---
 
@@ -437,16 +438,23 @@ ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO homestead_po
 
 ### 9.1 Repository Layout
 
+Stack compose files live under `stacks/`, split into two subdirectories by review tier — `stacks/prod/` and `stacks/dev/` — so that GitHub CODEOWNERS and branch protection can require review for one and not the other (Section 9.5). This split is a repository/CI concern only; the agent has no concept of "environment" and treats every stack identically regardless of which subdirectory its compose file lives in (Section 9.5).
+
 ```
 config-repo/
-├── manifest.yml          # homestead manifest index — polled by the agent
+├── manifest.yml          # homestead manifest index — polled by the agent; always requires review
 └── stacks/
-    ├── api.yml           # Docker Compose spec for the api stack
-    ├── dashboard.yml     # Docker Compose spec for the dashboard stack
-    └── monitoring.yml    # Docker Compose spec for the monitoring stack
+    ├── prod/
+    │   ├── api.yml       # Docker Compose spec for the prod api stack; requires review
+    │   └── dashboard.yml
+    └── dev/
+        ├── api.yml       # Docker Compose spec for the dev api stack; no review required, updated by CI
+        └── dashboard.yml
 ```
 
-`manifest.yml` is the only file the agent is required to parse. It references compose files by relative path. All compose files must be in the same repository.
+`manifest.yml` is the only file the agent is required to parse, and it must be at the repo root (Section 6.1). It references compose files by relative path, so a stack's `compose:` field simply points at `stacks/prod/api.yml` or `stacks/dev/api.yml` — the agent resolves and reads whichever path is given, with no special handling for either. All compose files must be in the same repository.
+
+`stacks/` itself is a naming convention adopted by this document, not a constraint the agent or `ConfigProvider` enforces. The agent has no hardcoded expectation of a `stacks/` directory, or of any particular directory name or depth — it validates only that a `compose:` path exists in the repo (Section 9.4). An operator is free to use a different layout (e.g. `apps/prod/team_one/api.yml`) as long as `manifest.yml` stays at the repo root and every `compose:` path is correct relative to it.
 
 ### 9.2 Manifest Schema
 
@@ -544,6 +552,26 @@ On each manifest fetch, the agent validates:
 - All `backup.schedule` values are valid cron expressions.
 
 Validation failures are written as a `pipeline_event` with `event_type: manifest_validation_failed` and the polling loop continues on the last valid manifest.
+
+### 9.5 Review Policy and CODEOWNERS
+
+The config repo needs two different change-review policies operating side by side: routine image-tag bumps to a dev stack should merge with no human review (so an app's own CI can push a new tag on every commit to `main` and have it live within one poll interval), while any change to `manifest.yml` or a prod stack's compose file should require review before merging. GitHub's `CODEOWNERS` file plus the "Require review from Code Owners" branch protection setting is the only native mechanism for a path-scoped review requirement — a review requirement that isn't backed by CODEOWNERS applies uniformly to every PR regardless of which files it touches, so this only works if the repo layout keeps prod- and dev-reviewed paths separable by pattern (Section 9.1).
+
+Given the layout in Section 9.1, `CODEOWNERS` is a small, unambiguous list — no reliance on glob ordering or last-match-wins exceptions:
+
+```
+# config-repo/.github/CODEOWNERS
+/manifest.yml       @homeowner
+/stacks/prod/        @homeowner
+```
+
+`stacks/dev/` has no entry and is therefore excluded from the Code Owners review requirement entirely. Whether branch protection additionally requires *some* human-approved PR for every change (even to unowned paths), or allows direct pushes/auto-merge to `main` for dev-tier files, is a choice made in the repository's branch protection settings, not in this document — this document's scope is the file layout that makes either choice expressible.
+
+CODEOWNERS review alone does not enforce anything by itself — a "Require review from Code Owners" rule only takes effect on changes that go through a pull request. For this scheme to actually be enforced rather than merely advisory, the branch protection rule for `main` must also have "Require a pull request before merging" enabled, with direct pushes to `main` disallowed (including for administrators, unless an explicit exception is intended). Without that, `manifest.yml` or a prod stack's compose file could still be pushed straight to `main`, bypassing review entirely.
+
+The same directory-per-owner pattern extends to per-team or per-service review, if different prod apps need different reviewers — e.g. `stacks/prod/team_one/` and `stacks/prod/team_two/`, each with its own `CODEOWNERS` entry (`/stacks/prod/team_one/ @team-one`, `/stacks/prod/team_two/ @team-two`). Because each subdirectory's path is disjoint from the others, this scales to arbitrary depth (down to per-service, if ever needed) without introducing any pattern overlap or last-match-wins ambiguity — the same property that makes the base prod/dev split robust holds at any level of subdivision.
+
+This is a repository configuration concern, not an agent concern: the agent has no visibility into GitHub review state and would deploy a change the moment it lands on the tracked branch (Section 6.1) regardless of how it got there. The mechanism by which a dev stack's compose file gets its image tag bumped on every app-repo commit (e.g. a GitHub Actions workflow in the app's own repo pushing to this repo) is outside Homestead's scope — Homestead only requires that whatever lands on the tracked branch is a valid manifest and set of compose files.
 
 ---
 
@@ -1074,6 +1102,16 @@ The CLI approach delegates all stack reconciliation logic to a well-tested imple
 | No health endpoint (rely on systemd process state only) | `Restart=on-failure` (Section 4.2) only detects process exit, not a live-but-stuck process (e.g., a deadlocked polling loop). A health endpoint lets systemd or an external supervisor detect and act on that failure mode. |
 | Single combined endpoint | A single endpoint conflates "is the process alive" with "are all dependencies healthy." Splitting them lets a supervisor use `/health` for a restart trigger (never wants to restart-loop the agent just because the state store is briefly down) and `/status` for diagnostics/dashboards without those two concerns interfering with each other. |
 | Unix domain socket instead of loopback TCP | More restrictive (no network stack involved at all), but less convenient for common tooling (`curl`, browsers, monitoring agents) that expect plain HTTP over TCP. Loopback TCP already satisfies the no-inbound-network-interface requirement (PRD BA-01) since it is unreachable off-host. |
+
+### 18.18 Prod/Dev Review Policy — Directory split by review tier
+
+**Selected:** Stack compose files live under `stacks/prod/` and `stacks/dev/`; `CODEOWNERS` gates `manifest.yml` and `stacks/prod/` only (see Section 9.5). The agent has no concept of environment.
+
+| Alternative | Reason rejected |
+|---|---|
+| Flat `stacks/` directory with naming convention (e.g. `prod-api.yml`, `dev-api.yml`) | Achievable with CODEOWNERS glob patterns (`/stacks/prod-*.yml`), but relies on naming discipline rather than structure — a misnamed file silently gets the wrong review policy with no structural signal that anything is wrong. The directory split makes the review tier visually and structurally unambiguous. |
+| Single `stacks/` directory relying on CODEOWNERS last-match-wins ordering to exempt dev files | Technically expressible (a later, more specific pattern with no owner listed overrides an earlier broader pattern), but fragile — the correctness of the whole scheme depends on entry order in one file, and a reordering or a new broad pattern added later can silently re-gate files that were meant to be exempt. Rejected in favor of a scheme where correctness doesn't depend on ordering. |
+| Agent-aware `environment:` manifest field | Would let the agent apply different behavior (retry policy, notifications, guardrails) per environment in the future, but nothing in the current design needs that yet, and review-tiering itself only requires a file-path distinction, not an agent-visible one. Revisit if a real agent-behavior difference between environments emerges. |
 
 ---
 
