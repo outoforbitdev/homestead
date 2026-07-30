@@ -107,3 +107,36 @@ func TestFakeStateStore_RecordEventAndBackup(t *testing.T) {
 		t.Errorf("backups has %d entries, want 1", len(store.backups))
 	}
 }
+
+func TestFakeStateStore_UpdateServiceState(t *testing.T) {
+	store := newFakeStateStore()
+	ctx := context.Background()
+
+	if err := store.UpdateServiceState(ctx, ServiceState{
+		StackName:    "api",
+		ServiceName:  "web",
+		CurrentImage: "api:v2",
+		Status:       ServiceStateStatusRunning,
+	}); err != nil {
+		t.Fatalf("UpdateServiceState() returned unexpected error: %v", err)
+	}
+
+	key := "api/web"
+	got, ok := store.serviceStates[key]
+	if !ok {
+		t.Fatalf("serviceStates[%q] not found after UpdateServiceState()", key)
+	}
+
+	if got.StackName != "api" {
+		t.Errorf("StackName = %q, want %q", got.StackName, "api")
+	}
+	if got.ServiceName != "web" {
+		t.Errorf("ServiceName = %q, want %q", got.ServiceName, "web")
+	}
+	if got.CurrentImage != "api:v2" {
+		t.Errorf("CurrentImage = %q, want %q", got.CurrentImage, "api:v2")
+	}
+	if got.Status != ServiceStateStatusRunning {
+		t.Errorf("Status = %q, want %q", got.Status, ServiceStateStatusRunning)
+	}
+}
