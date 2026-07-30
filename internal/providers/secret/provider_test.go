@@ -1,4 +1,3 @@
-// internal/providers/secret/provider_test.go
 package secret
 
 import (

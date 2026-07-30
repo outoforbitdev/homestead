@@ -1,4 +1,3 @@
-// internal/providers/config/provider_test.go
 package config
 
 import (

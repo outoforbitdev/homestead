@@ -12,6 +12,8 @@ import (
 // like "60s", matching the format used throughout agent.yml.
 type Duration time.Duration
 
+// UnmarshalYAML implements yaml.Unmarshaler, parsing a YAML string like "60s"
+// into a Duration via time.ParseDuration.
 func (d *Duration) UnmarshalYAML(unmarshal func(interface{}) error) error {
 	var raw string
 	if err := unmarshal(&raw); err != nil {
@@ -35,11 +37,15 @@ type AgentConfig struct {
 	Health         HealthConfig         `yaml:"health"`
 }
 
+// ConfigProviderConfig is the config_provider section of agent.yml, selecting
+// and configuring the ConfigProvider implementation to use (Section 5.2).
 type ConfigProviderConfig struct {
 	Type string    `yaml:"type"`
 	Git  GitConfig `yaml:"git"`
 }
 
+// GitConfig is the config_provider.git section of agent.yml, used when
+// config_provider.type is "git".
 type GitConfig struct {
 	RepoURL      string   `yaml:"repo_url"`
 	Branch       string   `yaml:"branch"`
@@ -48,15 +54,21 @@ type GitConfig struct {
 	PollInterval Duration `yaml:"poll_interval"`
 }
 
+// SecretProviderConfig is the secret_provider section of agent.yml, selecting
+// and configuring the SecretProvider implementation to use (Section 5.2).
 type SecretProviderConfig struct {
 	Type      string          `yaml:"type"`
 	Infisical InfisicalConfig `yaml:"infisical"`
 }
 
+// InfisicalConfig is the secret_provider.infisical section of agent.yml, used
+// when secret_provider.type is "infisical".
 type InfisicalConfig struct {
 	URL string `yaml:"url"`
 }
 
+// StateStoreConfig is the state_store section of agent.yml, selecting and
+// configuring the StateStore implementation to use (Section 5.2).
 type StateStoreConfig struct {
 	Type     string         `yaml:"type"`
 	Postgres PostgresConfig `yaml:"postgres"`
@@ -67,11 +79,15 @@ type StateStoreConfig struct {
 // (Section 5.3), never from agent.yml.
 type PostgresConfig struct{}
 
+// DeploymentConfig is the deployment section of agent.yml, controlling retry
+// behavior for failed deployments.
 type DeploymentConfig struct {
 	MaxRetries        int      `yaml:"max_retries"`
 	RetryBaseInterval Duration `yaml:"retry_base_interval"`
 }
 
+// HealthConfig is the health section of agent.yml, controlling where the
+// agent's health check endpoint binds and listens.
 type HealthConfig struct {
 	BindAddress string `yaml:"bind_address"`
 	Port        int    `yaml:"port"`

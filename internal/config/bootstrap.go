@@ -6,7 +6,7 @@ import (
 )
 
 // requiredBootstrapEnvVars are the only credentials the agent reads directly
-// from the OS environment (Section 5.3) — every other credential flows
+// from the OS environment (Section 5.3); every other credential flows
 // through a SecretProvider.
 var requiredBootstrapEnvVars = []string{
 	"INFISICAL_CLIENT_ID",

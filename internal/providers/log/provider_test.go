@@ -1,4 +1,3 @@
-// internal/providers/log/provider_test.go
 package log
 
 import (
