@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sync"
 
@@ -25,6 +26,22 @@ func (e *DependencyError) Error() string { return e.Err.Error() }
 
 // Unwrap returns the wrapped error, so errors.As/errors.Is see through it.
 func (e *DependencyError) Unwrap() error { return e.Err }
+
+// GitOperationError indicates a git subprocess operation (fetch, resolving
+// the remote branch, or checkout) failed after the provider's one-time
+// dependency validation already succeeded. It is recoverable: the caller
+// should log it and retry on the next poll, distinct from a manifest
+// parse or validation failure, which is a content problem rather than a
+// connectivity or repository-state problem.
+type GitOperationError struct {
+	Err error
+}
+
+// Error returns the wrapped error's message.
+func (e *GitOperationError) Error() string { return e.Err.Error() }
+
+// Unwrap returns the wrapped error, so errors.As/errors.Is see through it.
+func (e *GitOperationError) Unwrap() error { return e.Err }
 
 // Provider implements configprovider.ConfigProvider (internal/providers/config)
 // against a Git repository, per technical-design.md Section 6.
@@ -54,22 +71,24 @@ func NewProvider(cfg config.GitConfig) *Provider {
 // failure. On every call it fetches origin and compares the current
 // origin/branch SHA to lastHash: if unchanged, it returns (nil, lastHash,
 // nil); if changed, it checks out the new commit, parses manifest.yml, and
-// validates it. A git operation, manifest parse, or validation failure
-// after the dependency check is returned as a plain error without
-// advancing past lastHash, so the caller keeps operating on the last valid
-// manifest and retries on the next poll.
+// validates it. A git operation failure (fetch, resolving the remote
+// branch, or checkout) after the dependency check is returned as a
+// *GitOperationError; a manifest parse or validation failure is returned
+// as a plain error. Either way lastHash is left unchanged, so the caller
+// keeps operating on the last valid manifest and retries on the next
+// poll.
 func (p *Provider) Fetch(ctx context.Context, lastHash string) (*manifest.Manifest, string, error) {
 	if err := p.ensureValidated(ctx); err != nil {
 		return nil, lastHash, &DependencyError{Err: err}
 	}
 
 	if err := fetchOrigin(ctx, p.localPath, p.sshKeyPath); err != nil {
-		return nil, lastHash, err
+		return nil, lastHash, &GitOperationError{Err: err}
 	}
 
 	sha, err := remoteBranchSHA(ctx, p.localPath, p.branch)
 	if err != nil {
-		return nil, lastHash, err
+		return nil, lastHash, &GitOperationError{Err: err}
 	}
 
 	if sha == lastHash {
@@ -77,28 +96,46 @@ func (p *Provider) Fetch(ctx context.Context, lastHash string) (*manifest.Manife
 	}
 
 	if err := checkoutBranch(ctx, p.localPath, p.branch); err != nil {
-		return nil, lastHash, err
+		return nil, lastHash, &GitOperationError{Err: err}
 	}
 
 	data, err := os.ReadFile(filepath.Join(p.localPath, "manifest.yml"))
 	if err != nil {
+		p.restoreWorkingTree(ctx, lastHash)
 		return nil, lastHash, fmt.Errorf("reading manifest.yml: %w", err)
 	}
 
 	m, err := manifest.Parse(data)
 	if err != nil {
+		p.restoreWorkingTree(ctx, lastHash)
 		return nil, lastHash, err
 	}
 
 	if err := manifest.Validate(m); err != nil {
+		p.restoreWorkingTree(ctx, lastHash)
 		return nil, lastHash, err
 	}
 
 	if err := manifest.ValidateComposeReferences(m, p.localPath); err != nil {
+		p.restoreWorkingTree(ctx, lastHash)
 		return nil, lastHash, err
 	}
 
 	return m, sha, nil
+}
+
+// restoreWorkingTree checks out hash in the working tree at p.localPath,
+// used to undo a checkout of a commit that failed manifest validation so
+// the working tree stays in sync with lastHash (the caller's notion of the
+// current manifest). It is a best-effort operation: if hash is empty (no
+// prior valid commit exists yet) or the checkout itself fails, it silently
+// does nothing, since there is no better fallback state available.
+func (p *Provider) restoreWorkingTree(ctx context.Context, hash string) {
+	if hash == "" {
+		return
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", p.localPath, "checkout", hash)
+	_ = cmd.Run()
 }
 
 // ensureValidated runs the Section 6.3 startup dependency checks and the

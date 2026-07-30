@@ -78,16 +78,23 @@ pollLoop:
 
 // pollManifest calls Fetch once, logs the outcome, and returns the hash to
 // use as lastHash on the next call. A *git.DependencyError is fatal
-// (technical-design.md Section 6.3); any other error is a manifest parse or
-// validation failure and is logged as a recoverable event, leaving lastHash
-// unchanged so the agent keeps operating on the last valid manifest
-// (Milestone 2 acceptance criteria).
+// (technical-design.md Section 6.3). A *git.GitOperationError is a
+// transient git failure (network blip, deleted branch) and is logged as
+// such, distinct from a manifest parse or validation failure, which is a
+// content problem. Either non-fatal error leaves lastHash unchanged so the
+// agent keeps operating on the last valid manifest (Milestone 2 acceptance
+// criteria).
 func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvider, lastHash string) string {
 	m, hash, err := configProvider.Fetch(ctx, lastHash)
 	if err != nil {
 		var depErr *git.DependencyError
 		if errors.As(err, &depErr) {
 			log.Fatalf("homestead: %v", err)
+		}
+		var gitOpErr *git.GitOperationError
+		if errors.As(err, &gitOpErr) {
+			log.Printf("homestead: config_fetch_failed: %v", err)
+			return lastHash
 		}
 		log.Printf("homestead: manifest_validation_failed: %v", err)
 		return lastHash

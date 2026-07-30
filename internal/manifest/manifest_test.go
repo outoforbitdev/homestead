@@ -121,6 +121,19 @@ func TestParse_MalformedYAML(t *testing.T) {
 	}
 }
 
+func TestParse_TypoTopLevelKeyIsRejected(t *testing.T) {
+	const typoManifest = `
+version: "1"
+stack:
+  - name: myapp
+    compose: stacks/myapp.yml
+`
+	m, err := Parse([]byte(typoManifest))
+	if err == nil {
+		t.Fatalf("Parse() returned nil error for a typo'd top-level key, want a strict-decoding error; got manifest %+v", m)
+	}
+}
+
 func TestParse_EmptyManifest(t *testing.T) {
 	m, err := Parse([]byte(""))
 	if err != nil {

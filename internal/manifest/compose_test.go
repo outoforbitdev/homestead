@@ -141,6 +141,28 @@ func TestValidateComposeReferences_GrantReferencesUnknownService(t *testing.T) {
 	}
 }
 
+func TestValidateComposeReferences_ComposePathEscapesRepoRoot(t *testing.T) {
+	repoRoot := t.TempDir()
+
+	m := &Manifest{
+		Stacks: []Stack{
+			{
+				Name:     "myapp",
+				Compose:  "../../etc/passwd",
+				Services: map[string]Service{"api": {}},
+			},
+		},
+	}
+
+	err := ValidateComposeReferences(m, repoRoot)
+	if err == nil {
+		t.Fatal("ValidateComposeReferences() returned nil error, want an outside-repo error")
+	}
+	if !contains(err.Error(), "resolves outside the config repo") {
+		t.Errorf("ValidateComposeReferences() error = %q, want it to mention resolving outside the config repo", err.Error())
+	}
+}
+
 func TestValidateComposeReferences_MalformedGrant(t *testing.T) {
 	repoRoot := t.TempDir()
 

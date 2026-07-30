@@ -1,7 +1,10 @@
 package manifest
 
 import (
+	"bytes"
+	"errors"
 	"fmt"
+	"io"
 
 	"gopkg.in/yaml.v3"
 )
@@ -78,12 +81,19 @@ type Service struct {
 	Secrets       []string `yaml:"secrets"`
 }
 
-// Parse decodes manifest.yml content into a Manifest. It does not perform
+// Parse decodes manifest.yml content into a Manifest. Decoding is strict:
+// an unrecognized top-level or nested key (for example a typo'd "stack:"
+// instead of "stacks:") is a parse error rather than being silently
+// ignored, since a silently-ignored typo would otherwise produce an empty
+// Manifest that passes both validation passes trivially. Empty input
+// decodes to a zero-value Manifest with no error. Parse does not perform
 // any of the Section 9.4 validation rules; call Validate and
 // ValidateComposeReferences afterward.
 func Parse(data []byte) (*Manifest, error) {
 	var m Manifest
-	if err := yaml.Unmarshal(data, &m); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&m); err != nil && !errors.Is(err, io.EOF) {
 		return nil, fmt.Errorf("parsing manifest: %w", err)
 	}
 	return &m, nil

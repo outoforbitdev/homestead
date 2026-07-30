@@ -27,6 +27,10 @@ func ValidateComposeReferences(m *Manifest, repoRoot string) error {
 
 	for _, stack := range m.Stacks {
 		composePath := filepath.Join(repoRoot, stack.Compose)
+		rel, err := filepath.Rel(repoRoot, composePath)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return fmt.Errorf("stacks[%s]: compose path %q resolves outside the config repo", stack.Name, stack.Compose)
+		}
 		data, err := os.ReadFile(composePath)
 		if err != nil {
 			return fmt.Errorf("stacks[%s]: compose file %q not found: %w", stack.Name, stack.Compose, err)
