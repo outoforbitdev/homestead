@@ -8,15 +8,16 @@ import (
 	"github.com/outoforbitdev/homestead/internal/providers/state"
 )
 
-// ConfigProviderFactory constructs a ConfigProvider from its provider-specific
-// raw YAML config (the map under config_provider.<type> in agent.yml).
-type ConfigProviderFactory func(rawConfig map[string]interface{}) (configprovider.ConfigProvider, error)
+// ConfigProviderFactory constructs a ConfigProvider from the provider-specific
+// configuration value (e.g. config.GitConfig) decoded under config_provider.<type>
+// in agent.yml.
+type ConfigProviderFactory func(rawConfig interface{}) (configprovider.ConfigProvider, error)
 
-// SecretProviderFactory constructs a SecretProvider from its provider-specific raw config.
-type SecretProviderFactory func(rawConfig map[string]interface{}) (secret.SecretProvider, error)
+// SecretProviderFactory constructs a SecretProvider from the provider-specific configuration value.
+type SecretProviderFactory func(rawConfig interface{}) (secret.SecretProvider, error)
 
-// StateStoreFactory constructs a StateStore from its provider-specific raw config.
-type StateStoreFactory func(rawConfig map[string]interface{}) (state.StateStore, error)
+// StateStoreFactory constructs a StateStore from the provider-specific configuration value.
+type StateStoreFactory func(rawConfig interface{}) (state.StateStore, error)
 
 // Registry selects and constructs provider implementations by the "type"
 // field in agent.yml (Section 5.2). Adding a new implementation requires
@@ -53,7 +54,8 @@ func (r *Registry) RegisterStateStore(providerType string, factory StateStoreFac
 }
 
 // NewConfigProvider constructs a config provider using the factory registered for that type, returning an error if none is registered.
-func (r *Registry) NewConfigProvider(providerType string, rawConfig map[string]interface{}) (configprovider.ConfigProvider, error) {
+// rawConfig is the provider-specific configuration value forwarded as-is to the registered factory.
+func (r *Registry) NewConfigProvider(providerType string, rawConfig interface{}) (configprovider.ConfigProvider, error) {
 	factory, ok := r.configProviders[providerType]
 	if !ok {
 		return nil, fmt.Errorf("no config provider registered for type %q", providerType)
@@ -62,7 +64,8 @@ func (r *Registry) NewConfigProvider(providerType string, rawConfig map[string]i
 }
 
 // NewSecretProvider constructs a secret provider using the factory registered for that type, returning an error if none is registered.
-func (r *Registry) NewSecretProvider(providerType string, rawConfig map[string]interface{}) (secret.SecretProvider, error) {
+// rawConfig is the provider-specific configuration value forwarded as-is to the registered factory.
+func (r *Registry) NewSecretProvider(providerType string, rawConfig interface{}) (secret.SecretProvider, error) {
 	factory, ok := r.secretProviders[providerType]
 	if !ok {
 		return nil, fmt.Errorf("no secret provider registered for type %q", providerType)
@@ -71,7 +74,8 @@ func (r *Registry) NewSecretProvider(providerType string, rawConfig map[string]i
 }
 
 // NewStateStore constructs a state store using the factory registered for that type, returning an error if none is registered.
-func (r *Registry) NewStateStore(providerType string, rawConfig map[string]interface{}) (state.StateStore, error) {
+// rawConfig is the provider-specific configuration value forwarded as-is to the registered factory.
+func (r *Registry) NewStateStore(providerType string, rawConfig interface{}) (state.StateStore, error) {
 	factory, ok := r.stateStores[providerType]
 	if !ok {
 		return nil, fmt.Errorf("no state store registered for type %q", providerType)

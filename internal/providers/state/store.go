@@ -8,8 +8,8 @@ type StateStore interface {
 	// generated ID for use in subsequent UpdateDeployment and RecordEvent calls.
 	RecordDeployment(ctx context.Context, d Deployment) (id string, err error)
 
-	// UpdateDeployment sets the terminal status and outcome of a deployment
-	// previously created by RecordDeployment.
+	// UpdateDeployment sets the deployment's status and, once known, its
+	// outcome, for a deployment previously created by RecordDeployment.
 	UpdateDeployment(ctx context.Context, id string, status DeploymentStatus, outcome *DeploymentOutcome) error
 
 	// RecordEvent appends a pipeline event to the deployment identified by

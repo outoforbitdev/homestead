@@ -24,7 +24,7 @@ func TestRegistry_NewConfigProvider_Unregistered(t *testing.T) {
 
 func TestRegistry_NewConfigProvider_Registered(t *testing.T) {
 	r := NewRegistry()
-	r.RegisterConfigProvider("git", func(rawConfig map[string]interface{}) (configprovider.ConfigProvider, error) {
+	r.RegisterConfigProvider("git", func(rawConfig interface{}) (configprovider.ConfigProvider, error) {
 		return stubConfigProvider{}, nil
 	})
 
