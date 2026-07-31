@@ -17,7 +17,9 @@ import (
 
 	"github.com/outoforbitdev/homestead/internal/agent"
 	agentconfig "github.com/outoforbitdev/homestead/internal/config"
+	"github.com/outoforbitdev/homestead/internal/docker"
 	"github.com/outoforbitdev/homestead/internal/health"
+	"github.com/outoforbitdev/homestead/internal/network"
 	"github.com/outoforbitdev/homestead/internal/providers"
 	configprovider "github.com/outoforbitdev/homestead/internal/providers/config"
 	"github.com/outoforbitdev/homestead/internal/providers/config/git"
@@ -26,6 +28,11 @@ import (
 	"github.com/outoforbitdev/homestead/internal/providers/state"
 	"github.com/outoforbitdev/homestead/internal/providers/state/postgres"
 )
+
+// homestead_backup is the fixed name of the network the agent ensures
+// exists on every startup (technical-design.md Section 13.3). It is not
+// configurable via agent.yml.
+const homesteadBackupNetwork = "homestead_backup"
 
 func main() {
 	configPath := flag.String("config", "/etc/homestead/agent.yml", "path to the agent configuration file")
@@ -41,6 +48,10 @@ func main() {
 	}
 
 	if err := agent.CheckToolsPresent(exec.LookPath); err != nil {
+		log.Fatalf("homestead: %v", err)
+	}
+
+	if err := docker.VerifySwarmActive(context.Background()); err != nil {
 		log.Fatalf("homestead: %v", err)
 	}
 
@@ -80,6 +91,10 @@ func main() {
 	})
 	configProvider, err := registry.NewConfigProvider(cfg.ConfigProvider.Type, cfg.ConfigProvider.Git)
 	if err != nil {
+		log.Fatalf("homestead: %v", err)
+	}
+
+	if err := network.EnsureNetwork(context.Background(), homesteadBackupNetwork); err != nil {
 		log.Fatalf("homestead: %v", err)
 	}
 
