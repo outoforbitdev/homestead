@@ -208,3 +208,6 @@ __marimo__/
 
 # Superpowers subagent-driven-development scratch workspace
 .superpowers/
+
+# Local build output
+/bin/
