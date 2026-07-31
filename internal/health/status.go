@@ -33,13 +33,23 @@ func NewStatus() *Status {
 // poll attempt: whether the provider was reachable, and the manifest hash
 // currently known to be current (the caller's lastHash, whether or not
 // this particular poll changed it).
+//
+// LastPollAt reflects the last successful (reachable) poll, not merely the
+// last attempt. When reachable is false, the previously recorded LastPollAt
+// is preserved unchanged (nil if there has never been a successful poll),
+// so /status can answer "how stale is my config?" during an outage instead
+// of showing a timestamp that keeps advancing every poll interval.
 func (s *Status) RecordConfigProviderPoll(reachable bool, manifestHash string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	now := time.Now().UTC()
+	lastPollAt := s.configProvider.LastPollAt
+	if reachable {
+		now := time.Now().UTC()
+		lastPollAt = &now
+	}
 	s.configProvider = ConfigProviderStatus{
 		Reachable:        reachable,
-		LastPollAt:       &now,
+		LastPollAt:       lastPollAt,
 		LastManifestHash: manifestHash,
 	}
 }

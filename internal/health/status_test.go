@@ -58,6 +58,26 @@ func TestStatus_RecordConfigProviderPoll_LatestWins(t *testing.T) {
 	}
 }
 
+func TestStatus_RecordConfigProviderPoll_UnreachablePreservesLastPollAt(t *testing.T) {
+	s := NewStatus()
+
+	s.RecordConfigProviderPoll(true, "abc123")
+	firstPollAt := s.ConfigProvider().LastPollAt
+	if firstPollAt == nil {
+		t.Fatal("ConfigProvider().LastPollAt = nil after a reachable poll, want a timestamp")
+	}
+
+	s.RecordConfigProviderPoll(false, "")
+
+	cp := s.ConfigProvider()
+	if cp.LastPollAt == nil {
+		t.Fatal("ConfigProvider().LastPollAt = nil after an unreachable poll, want the last successful poll's timestamp preserved")
+	}
+	if !cp.LastPollAt.Equal(*firstPollAt) {
+		t.Errorf("ConfigProvider().LastPollAt = %v after an unreachable poll, want it unchanged from the last successful poll %v", cp.LastPollAt, firstPollAt)
+	}
+}
+
 func TestStatus_ConcurrentAccess(t *testing.T) {
 	s := NewStatus()
 	var wg sync.WaitGroup

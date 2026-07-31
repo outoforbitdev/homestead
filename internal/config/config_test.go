@@ -187,6 +187,112 @@ func TestLoad_MalformedYAML(t *testing.T) {
 	}
 }
 
+func TestLoad_HealthPortOutOfRange(t *testing.T) {
+	const badPort = `
+config_provider:
+  type: git
+  git:
+    repo_url: git@github.com:outoforbitdev/config-applications.git
+    local_path: /var/lib/homestead/config
+    ssh_key_path: /etc/homestead/ssh/id_ed25519
+
+secret_provider:
+  type: infisical
+  infisical:
+    url: https://infisical.mylab.com
+
+state_store:
+  type: postgres
+
+health:
+  bind_address: 127.0.0.1
+  port: 70000
+`
+	path := writeTempConfig(t, badPort)
+
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("Load() returned nil error, want an error naming health.port")
+	}
+	const wantSubstring = "health.port"
+	if got := err.Error(); !contains(got, wantSubstring) {
+		t.Errorf("Load() error = %q, want it to contain %q", got, wantSubstring)
+	}
+}
+
+func TestLoad_HealthBindAddressNotLoopback(t *testing.T) {
+	const nonLoopback = `
+config_provider:
+  type: git
+  git:
+    repo_url: git@github.com:outoforbitdev/config-applications.git
+    local_path: /var/lib/homestead/config
+    ssh_key_path: /etc/homestead/ssh/id_ed25519
+
+secret_provider:
+  type: infisical
+  infisical:
+    url: https://infisical.mylab.com
+
+state_store:
+  type: postgres
+
+health:
+  bind_address: 0.0.0.0
+  port: 9090
+`
+	path := writeTempConfig(t, nonLoopback)
+
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("Load() returned nil error, want an error naming health.bind_address")
+	}
+	got := err.Error()
+	if !contains(got, "health.bind_address") {
+		t.Errorf("Load() error = %q, want it to contain %q", got, "health.bind_address")
+	}
+	if !contains(got, "loopback") {
+		t.Errorf("Load() error = %q, want it to mention %q", got, "loopback")
+	}
+}
+
+func TestLoad_HealthBindAddressLoopbackAccepted(t *testing.T) {
+	for _, addr := range []string{"127.0.0.1", "::1"} {
+		addr := addr
+		t.Run(addr, func(t *testing.T) {
+			loopbackConfig := `
+config_provider:
+  type: git
+  git:
+    repo_url: git@github.com:outoforbitdev/config-applications.git
+    local_path: /var/lib/homestead/config
+    ssh_key_path: /etc/homestead/ssh/id_ed25519
+
+secret_provider:
+  type: infisical
+  infisical:
+    url: https://infisical.mylab.com
+
+state_store:
+  type: postgres
+
+health:
+  bind_address: ` + addr + `
+  port: 9090
+`
+			path := writeTempConfig(t, loopbackConfig)
+
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load() returned unexpected error for loopback bind_address %q: %v", addr, err)
+			}
+			if cfg.Health.BindAddress != addr {
+				t.Errorf("Health.BindAddress = %q, want %q", cfg.Health.BindAddress, addr)
+			}
+		})
+	}
+}
+
 func TestLoad_FileNotFound(t *testing.T) {
 	_, err := Load(filepath.Join(t.TempDir(), "does-not-exist.yml"))
 	if err == nil {

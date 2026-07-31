@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"net"
 	"os"
 	"time"
 
@@ -177,6 +178,17 @@ func (c *AgentConfig) Validate() error {
 	}
 	if c.StateStore.Type != "postgres" {
 		return fmt.Errorf("state_store.type %q is not a supported state store type", c.StateStore.Type)
+	}
+
+	if c.Health.Port < 1 || c.Health.Port > 65535 {
+		return fmt.Errorf("health.port %d is out of range, must be between 1 and 65535", c.Health.Port)
+	}
+	ip := net.ParseIP(c.Health.BindAddress)
+	if ip == nil {
+		return fmt.Errorf("health.bind_address %q is not a valid IP address", c.Health.BindAddress)
+	}
+	if !ip.IsLoopback() {
+		return fmt.Errorf("health.bind_address %q is not a loopback address; the health/status endpoints are unauthenticated and must only bind to loopback (127.0.0.1 or ::1)", c.Health.BindAddress)
 	}
 
 	return nil

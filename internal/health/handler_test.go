@@ -21,6 +21,23 @@ func TestHandleHealth_ReturnsOK(t *testing.T) {
 	}
 }
 
+func TestHandleHealth_IgnoresDependencyState(t *testing.T) {
+	status := NewStatus()
+	status.RecordConfigProviderPoll(false, "")
+
+	req := httptest.NewRequest(http.MethodGet, "/health", nil)
+	rec := httptest.NewRecorder()
+
+	Handler(status).ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Errorf("status = %d, want %d even when the config provider is unreachable", rec.Code, http.StatusOK)
+	}
+	if rec.Body.String() != "ok" {
+		t.Errorf("body = %q, want %q even when the config provider is unreachable", rec.Body.String(), "ok")
+	}
+}
+
 func TestHandleStatus_ReachableReturnsOK(t *testing.T) {
 	status := NewStatus()
 	status.RecordConfigProviderPoll(true, "abc123")
