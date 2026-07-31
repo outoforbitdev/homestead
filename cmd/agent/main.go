@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"strings"
 	"syscall"
 	"time"
 
@@ -20,6 +21,8 @@ import (
 	"github.com/outoforbitdev/homestead/internal/providers"
 	configprovider "github.com/outoforbitdev/homestead/internal/providers/config"
 	"github.com/outoforbitdev/homestead/internal/providers/config/git"
+	"github.com/outoforbitdev/homestead/internal/providers/secret"
+	"github.com/outoforbitdev/homestead/internal/providers/secret/infisical"
 	"github.com/outoforbitdev/homestead/internal/providers/state"
 	"github.com/outoforbitdev/homestead/internal/providers/state/postgres"
 )
@@ -80,8 +83,30 @@ func main() {
 		log.Fatalf("homestead: %v", err)
 	}
 
+	registry.RegisterSecretProvider("infisical", func(rawConfig interface{}) (secret.SecretProvider, error) {
+		infisicalCfg, ok := rawConfig.(agentconfig.InfisicalConfig)
+		if !ok {
+			return nil, fmt.Errorf("infisical secret provider: unexpected config type %T", rawConfig)
+		}
+		return infisical.NewProvider(infisical.Config{
+			URL:          infisicalCfg.URL,
+			Environment:  infisicalCfg.Environment,
+			ClientID:     os.Getenv("INFISICAL_CLIENT_ID"),
+			ClientSecret: os.Getenv("INFISICAL_CLIENT_SECRET"),
+		}), nil
+	})
+	secretProvider, err := registry.NewSecretProvider(cfg.SecretProvider.Type, cfg.SecretProvider.Infisical)
+	if err != nil {
+		log.Fatalf("homestead: %v", err)
+	}
+
+	secretProviderChecker, ok := secretProvider.(health.SecretProviderChecker)
+	if !ok {
+		log.Fatalf("homestead: secret provider %T does not support health checks (missing Ping method)", secretProvider)
+	}
+
 	status := health.NewStatus()
-	healthServer, err := health.NewServer(cfg.Health.BindAddress, cfg.Health.Port, status, pool)
+	healthServer, err := health.NewServer(cfg.Health.BindAddress, cfg.Health.Port, status, pool, secretProviderChecker)
 	if err != nil {
 		log.Fatalf("homestead: %v", err)
 	}
@@ -95,6 +120,7 @@ func main() {
 	defer stop()
 
 	lastHash, lastValidationFailure := pollManifest(ctx, configProvider, stateStore, status, "", "")
+	debugFetchSecretsIfConfigured(ctx, secretProvider)
 
 	log.Println("homestead: agent running")
 
@@ -110,6 +136,7 @@ pollLoop:
 			log.Fatalf("homestead: health server error: %v", err)
 		case <-ticker.C:
 			lastHash, lastValidationFailure = pollManifest(ctx, configProvider, stateStore, status, lastHash, lastValidationFailure)
+			debugFetchSecretsIfConfigured(ctx, secretProvider)
 		}
 	}
 
@@ -194,4 +221,32 @@ func recordManifestValidationFailure(ctx context.Context, stateStore state.State
 		return lastValidationFailure
 	}
 	return message
+}
+
+// debugFetchSecretsIfConfigured is a TEMPORARY debug hook satisfying
+// Milestone 5's acceptance criteria (a real fetch against a real Infisical
+// project, and proof that token refresh works past expiry) without adding
+// a permanent field to agent.yml's schema. Delete this function and its
+// call sites once Milestone 7's deployment pipeline calls GetSecrets for
+// real. Gated behind two ad hoc environment variables:
+// HOMESTEAD_DEBUG_SECRET_PROJECT (the project ref to fetch from) and
+// HOMESTEAD_DEBUG_SECRET_KEYS (a comma-separated list of keys to request).
+// Logs only counts and key names, never secret values.
+func debugFetchSecretsIfConfigured(ctx context.Context, secretProvider secret.SecretProvider) {
+	project := os.Getenv("HOMESTEAD_DEBUG_SECRET_PROJECT")
+	keysRaw := os.Getenv("HOMESTEAD_DEBUG_SECRET_KEYS")
+	if project == "" || keysRaw == "" {
+		return
+	}
+	keys := strings.Split(keysRaw, ",")
+	for i := range keys {
+		keys[i] = strings.TrimSpace(keys[i])
+	}
+
+	secrets, err := secretProvider.GetSecrets(ctx, project, keys)
+	if err != nil {
+		log.Printf("homestead: debug_secret_fetch_failed: project=%s: %v", project, err)
+		return
+	}
+	log.Printf("homestead: debug_secret_fetch: retrieved %d/%d secret(s) for project %s", len(secrets), len(keys), project)
 }
