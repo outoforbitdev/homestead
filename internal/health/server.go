@@ -17,10 +17,10 @@ type Server struct {
 }
 
 // NewServer binds a listener at bindAddress:port and constructs a Server
-// serving Handler(status) on it. It returns a descriptive error if
-// binding fails, for example if the port is already in use, consistent
-// with this project's fail-loudly-on-startup convention.
-func NewServer(bindAddress string, port int, status *Status) (*Server, error) {
+// serving Handler(status, stateStore) on it. It returns a descriptive
+// error if binding fails, for example if the port is already in use,
+// consistent with this project's fail-loudly-on-startup convention.
+func NewServer(bindAddress string, port int, status *Status, stateStore StateStoreChecker) (*Server, error) {
 	addr := net.JoinHostPort(bindAddress, fmt.Sprintf("%d", port))
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
@@ -30,7 +30,7 @@ func NewServer(bindAddress string, port int, status *Status) (*Server, error) {
 	return &Server{
 		listener: listener,
 		httpServer: &http.Server{
-			Handler:      Handler(status),
+			Handler:      Handler(status, stateStore),
 			ReadTimeout:  5 * time.Second,
 			WriteTimeout: 5 * time.Second,
 		},
