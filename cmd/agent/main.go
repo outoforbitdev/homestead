@@ -12,12 +12,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/jackc/pgx/v5/pgxpool"
+
 	"github.com/outoforbitdev/homestead/internal/agent"
 	agentconfig "github.com/outoforbitdev/homestead/internal/config"
 	"github.com/outoforbitdev/homestead/internal/health"
 	"github.com/outoforbitdev/homestead/internal/providers"
 	configprovider "github.com/outoforbitdev/homestead/internal/providers/config"
 	"github.com/outoforbitdev/homestead/internal/providers/config/git"
+	"github.com/outoforbitdev/homestead/internal/providers/state"
+	"github.com/outoforbitdev/homestead/internal/providers/state/postgres"
 )
 
 func main() {
@@ -37,7 +41,33 @@ func main() {
 		log.Fatalf("homestead: %v", err)
 	}
 
+	dsn := os.Getenv("POSTGRES_DSN")
+	pool, err := pgxpool.New(context.Background(), dsn)
+	if err != nil {
+		log.Fatalf("homestead: state store: %v", err)
+	}
+	defer pool.Close()
+
+	pingCtx, pingCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	pingErr := pool.Ping(pingCtx)
+	pingCancel()
+	if pingErr != nil {
+		log.Fatalf("homestead: state store unreachable: %v", pingErr)
+	}
+
+	if err := postgres.RunMigrations(dsn); err != nil {
+		log.Fatalf("homestead: state store: %v", err)
+	}
+
 	registry := providers.NewRegistry()
+	registry.RegisterStateStore("postgres", func(rawConfig interface{}) (state.StateStore, error) {
+		return postgres.NewStore(pool), nil
+	})
+	stateStore, err := registry.NewStateStore(cfg.StateStore.Type, cfg.StateStore.Postgres)
+	if err != nil {
+		log.Fatalf("homestead: %v", err)
+	}
+
 	registry.RegisterConfigProvider("git", func(rawConfig interface{}) (configprovider.ConfigProvider, error) {
 		gitCfg, ok := rawConfig.(agentconfig.GitConfig)
 		if !ok {
@@ -45,14 +75,13 @@ func main() {
 		}
 		return git.NewProvider(gitCfg), nil
 	})
-
 	configProvider, err := registry.NewConfigProvider(cfg.ConfigProvider.Type, cfg.ConfigProvider.Git)
 	if err != nil {
 		log.Fatalf("homestead: %v", err)
 	}
 
 	status := health.NewStatus()
-	healthServer, err := health.NewServer(cfg.Health.BindAddress, cfg.Health.Port, status)
+	healthServer, err := health.NewServer(cfg.Health.BindAddress, cfg.Health.Port, status, pool)
 	if err != nil {
 		log.Fatalf("homestead: %v", err)
 	}
@@ -65,7 +94,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	lastHash := pollManifest(ctx, configProvider, status, "")
+	lastHash := pollManifest(ctx, configProvider, stateStore, status, "")
 
 	log.Println("homestead: agent running")
 
@@ -80,7 +109,7 @@ pollLoop:
 		case err := <-healthErrCh:
 			log.Fatalf("homestead: health server error: %v", err)
 		case <-ticker.C:
-			lastHash = pollManifest(ctx, configProvider, status, lastHash)
+			lastHash = pollManifest(ctx, configProvider, stateStore, status, lastHash)
 		}
 	}
 
@@ -98,11 +127,11 @@ pollLoop:
 // *git.DependencyError is fatal (technical-design.md Section 6.3). A
 // *git.GitOperationError marks the config provider unreachable in status
 // but is otherwise recoverable. Any other error is a manifest parse or
-// validation failure, which leaves the config provider marked reachable
-// (the remote itself was fine) and is logged as a recoverable event,
-// leaving lastHash unchanged so the agent keeps operating on the last
-// valid manifest.
-func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvider, status *health.Status, lastHash string) string {
+// validation failure: the config provider is marked reachable (the remote
+// itself was fine), the failure is recorded via stateStore.RecordEvent
+// with no associated deployment, and lastHash is left unchanged so the
+// agent keeps operating on the last valid manifest.
+func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvider, stateStore state.StateStore, status *health.Status, lastHash string) string {
 	m, hash, err := configProvider.Fetch(ctx, lastHash)
 	if err != nil {
 		var depErr *git.DependencyError
@@ -116,7 +145,7 @@ func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvi
 			return lastHash
 		}
 		status.RecordConfigProviderPoll(true, lastHash)
-		log.Printf("homestead: manifest_validation_failed: %v", err)
+		recordManifestValidationFailure(ctx, stateStore, err)
 		return lastHash
 	}
 	if m == nil {
@@ -127,4 +156,20 @@ func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvi
 	status.RecordConfigProviderPoll(true, hash)
 	log.Printf("homestead: manifest changed: %s, %d stacks, %d clusters", hash, len(m.Stacks), len(m.DatabaseClusters))
 	return hash
+}
+
+// recordManifestValidationFailure logs a manifest parse or validation
+// failure and records it as a pipeline_event with no associated
+// deployment (technical-design.md Section 9.4), since the failure occurs
+// at the config-fetch level, before any deployment sequence begins.
+func recordManifestValidationFailure(ctx context.Context, stateStore state.StateStore, fetchErr error) {
+	log.Printf("homestead: manifest_validation_failed: %v", fetchErr)
+	event := state.PipelineEvent{
+		EventType:  "manifest_validation_failed",
+		Message:    fetchErr.Error(),
+		OccurredAt: time.Now().UTC(),
+	}
+	if recErr := stateStore.RecordEvent(ctx, "", event); recErr != nil {
+		log.Printf("homestead: failed to record manifest_validation_failed event: %v", recErr)
+	}
 }
