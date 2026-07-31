@@ -155,7 +155,7 @@ func (c *client) writeSecret(ctx context.Context, method, accessToken, projectID
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("infisical: secret write failed: %s", describeErrorResponse(resp))
+		return fmt.Errorf("infisical: secret write failed: status %d", resp.StatusCode)
 	}
 	return nil
 }

@@ -104,21 +104,25 @@ func (p *Provider) SetSecret(ctx context.Context, projectRef string, key string,
 		return err
 	}
 
-	if createErr := p.client.createSecret(ctx, token, projectRef, p.cfg.Environment, key, value); createErr == nil {
+	createErr := p.client.createSecret(ctx, token, projectRef, p.cfg.Environment, key, value)
+	if createErr == nil {
 		return nil
 	}
 	if updateErr := p.client.updateSecret(ctx, token, projectRef, p.cfg.Environment, key, value); updateErr != nil {
-		return fmt.Errorf("infisical: writing secret %q to project %s: create and update both failed: %w", key, projectRef, updateErr)
+		return fmt.Errorf("infisical: writing secret %q to project %s: create failed: %v; update fallback also failed: %w", key, projectRef, createErr, updateErr)
 	}
 	return nil
 }
 
 // Ping reports whether Infisical is reachable and the configured Machine
-// Identity credentials are valid, by performing (or reusing) a login. Used
-// by internal/health's /status aggregation.
+// Identity credentials are valid, by performing a live login request on
+// every call. This deliberately bypasses the cached token used by
+// GetSecrets/SetSecret: a healthy /status reading must reflect whether
+// Infisical is reachable right now, not merely whether it was reachable
+// whenever the cached token was last obtained (which could be up to
+// tokenRefreshMargin's TTL ago). Used by internal/health's /status
+// aggregation.
 func (p *Provider) Ping(ctx context.Context) error {
-	p.mu.Lock()
-	_, err := p.accessTokenLocked(ctx)
-	p.mu.Unlock()
+	_, err := p.client.login(ctx, p.cfg.ClientID, p.cfg.ClientSecret)
 	return err
 }

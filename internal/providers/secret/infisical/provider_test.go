@@ -194,3 +194,43 @@ func TestProvider_Ping_FailsWhenServerUnreachable(t *testing.T) {
 		t.Error("Ping() returned nil error for an unreachable server, want an error")
 	}
 }
+
+// TestProvider_Ping_DetectsOutageAfterPriorSuccessfulLogin confirms that
+// Ping performs a live login on every call rather than reporting success
+// from a cached token. A prior successful GetSecrets call caches a valid
+// token; if Ping merely reused that cache, it would keep reporting healthy
+// even after the server starts failing (Finding 1 of the Milestone 5 final
+// review).
+func TestProvider_Ping_DetectsOutageAfterPriorSuccessfulLogin(t *testing.T) {
+	var loginCount int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v4/secrets" {
+			json.NewEncoder(w).Encode(map[string]interface{}{"secrets": []map[string]string{}})
+			return
+		}
+		n := atomic.AddInt32(&loginCount, 1)
+		// The first two logins succeed: one for the initial Ping, one for
+		// the GetSecrets call that follows (which needs its own fresh
+		// login, since Ping deliberately does not populate the cache).
+		// Every login after that fails, simulating an outage that starts
+		// only once the provider has already proven it can reach
+		// Infisical.
+		if n <= 2 {
+			json.NewEncoder(w).Encode(map[string]interface{}{"accessToken": "tok", "expiresIn": 3600})
+			return
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	p := NewProvider(Config{URL: server.URL, Environment: "prod", ClientID: "id", ClientSecret: "secret"})
+	if err := p.Ping(context.Background()); err != nil {
+		t.Fatalf("first Ping() returned unexpected error: %v", err)
+	}
+	if _, err := p.GetSecrets(context.Background(), "proj-1", nil); err != nil {
+		t.Fatalf("GetSecrets() returned unexpected error: %v", err)
+	}
+	if err := p.Ping(context.Background()); err == nil {
+		t.Error("second Ping() returned nil error after the server started failing, want an error (Ping must not report success from a stale cached token)")
+	}
+}

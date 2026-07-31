@@ -30,7 +30,10 @@ type StateStoreStatus struct {
 }
 
 // SecretProviderStatus is the secret_provider entry in GET /status's JSON
-// body.
+// body. Unlike the config provider, which is polled periodically, secret
+// provider reachability is checked live on every /status request (see
+// internal/health's Handler), so nothing in this package records it in
+// advance.
 type SecretProviderStatus struct {
 	DependencyStatus
 }
@@ -42,7 +45,6 @@ type SecretProviderStatus struct {
 type Status struct {
 	mu             sync.RWMutex
 	configProvider ConfigProviderStatus
-	secretProvider SecretProviderStatus
 }
 
 // NewStatus returns a Status with no recorded polls yet. Its zero-value
@@ -81,21 +83,4 @@ func (s *Status) ConfigProvider() ConfigProviderStatus {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	return s.configProvider
-}
-
-// RecordSecretProviderPoll updates the secret provider's reachability and
-// last-poll timestamp.
-func (s *Status) RecordSecretProviderPoll(reachable bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	now := time.Now()
-	s.secretProvider.Reachable = reachable
-	s.secretProvider.LastPollAt = &now
-}
-
-// SecretProvider returns a snapshot of the secret provider's current status.
-func (s *Status) SecretProvider() SecretProviderStatus {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.secretProvider
 }

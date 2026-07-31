@@ -84,7 +84,6 @@ func TestHandleHealth_IgnoresDependencyState(t *testing.T) {
 func TestHandleStatus_AllReachableReturnsOK(t *testing.T) {
 	status := NewStatus()
 	status.RecordConfigProviderPoll(true, "abc123")
-	status.RecordSecretProviderPoll(true)
 
 	req := httptest.NewRequest(http.MethodGet, "/status", nil)
 	rec := httptest.NewRecorder()
@@ -229,7 +228,6 @@ func TestHandleStatus_ContentTypeIsJSON(t *testing.T) {
 func TestHandleStatus_SecretProviderUnreachableReturns503(t *testing.T) {
 	status := NewStatus()
 	status.RecordConfigProviderPoll(true, "abc123")
-	status.RecordSecretProviderPoll(true)
 
 	handler := Handler(status, &fakeStateStoreChecker{}, &fakeSecretProviderChecker{err: errors.New("auth failed")})
 

@@ -83,10 +83,14 @@ func handleStatus(status *Status, stateStore StateStoreChecker, secretProvider S
 		}
 
 		spCtx, spCancel := context.WithTimeout(r.Context(), pingTimeout)
-		spErr := secretProvider.Ping(spCtx)
+		spReachable := secretProvider.Ping(spCtx) == nil
 		spCancel()
-		status.RecordSecretProviderPoll(spErr == nil)
-		sp := status.SecretProvider()
+		sp := SecretProviderStatus{
+			DependencyStatus: DependencyStatus{
+				Reachable:  spReachable,
+				LastPollAt: &now,
+			},
+		}
 
 		resp := statusResponse{
 			Status:         "ok",
