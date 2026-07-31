@@ -1,6 +1,6 @@
 # Homestead Agent: Installation and Testing Guide
 
-**Status:** Covers Milestone 1 (Agent Skeleton, Configuration Loading, and Provider Interfaces), Milestone 2 (Git Config Provider and Manifest Parsing), and Milestone 3 (Local Health/Status Endpoint). Updated as later milestones land.
+**Status:** Covers Milestone 1 (Agent Skeleton, Configuration Loading, and Provider Interfaces), Milestone 2 (Git Config Provider and Manifest Parsing), Milestone 3 (Local Health/Status Endpoint), and Milestone 4 (State Store, PostgreSQL, Manually Provisioned). Updated as later milestones land.
 
 **Audience:** Whoever is installing the agent binary on the real home lab host and verifying each milestone's acceptance criteria.
 
@@ -10,7 +10,8 @@
 
 - A Linux host with `git` and `docker` installed and on `PATH`.
 - A user account with `sudo` access for setup.
-- Go 1.23+ on the machine building the binary (this can be your dev machine; the agent is a single static binary and doesn't need Go installed on the server).
+- Go 1.24+ on the machine building the binary (this can be your dev machine; the agent is a single static binary and doesn't need Go installed on the server). Milestone 4 raised this from 1.23, since `golang-migrate` (used for schema migrations) itself requires 1.24.0 minimum.
+- As of Milestone 4, a PostgreSQL instance the agent can reach via `POSTGRES_DSN`. Phase 1 provisions this manually (Section 7 below); the agent bootstrapping its own Postgres container is Milestone 11.
 
 Check the server's CPU architecture before building, since the binary must be cross-compiled to match:
 
@@ -128,23 +129,51 @@ Every field under `config_provider.git` is required as of Milestone 1's validati
 
 ---
 
-## 7. Write bootstrap credentials
+## 7. Provision PostgreSQL (manual, Milestone 4)
 
-`INFISICAL_CLIENT_ID`, `INFISICAL_CLIENT_SECRET`, and `POSTGRES_DSN` are validated for presence (not yet consumed until Milestones 5 and 4), so any non-empty placeholder values work for now:
+Milestone 4 is deliberately "manually provisioned": the agent runs its own schema migrations and connects to whatever Postgres it's pointed at via `POSTGRES_DSN`, but standing up that Postgres instance itself is still an operator step in Phase 1 (the agent bootstrapping its own Postgres container is Milestone 11). The simplest option for a single-host home lab is a plain `docker run`, kept alive independently of the `homestead` systemd unit:
+
+```bash
+sudo mkdir -p /var/lib/homestead/postgres
+docker run -d --name homestead-postgres \
+  --restart unless-stopped \
+  -e POSTGRES_PASSWORD='<choose a real password>' \
+  -e POSTGRES_USER=homestead \
+  -e POSTGRES_DB=homestead \
+  -p 127.0.0.1:5432:5432 \
+  -v /var/lib/homestead/postgres:/var/lib/postgresql/data \
+  postgres:16
+```
+
+Bind to `127.0.0.1` only, same rationale as the health endpoint: nothing needs to reach Postgres from off-host. The volume mount makes the data survive a container restart or `docker rm`/re-`run`.
+
+You do **not** need to create the schema, the `deployments`/`pipeline_events`/`service_state`/`backup_records` tables, or the `homestead_portal` role yourself. The agent applies all of that automatically on startup via embedded migrations, and re-running them on every restart is safe (idempotent). If you're curious, you can verify with `psql` after the agent has started once:
+
+```bash
+docker exec -it homestead-postgres psql -U homestead -d homestead -c '\dt'
+```
+
+---
+
+## 8. Write bootstrap credentials
+
+`INFISICAL_CLIENT_ID` and `INFISICAL_CLIENT_SECRET` are validated for presence only (not yet consumed until Milestone 5), so any non-empty placeholder value works for those two. `POSTGRES_DSN` is real as of Milestone 4: point it at the Postgres instance from Section 7, using the same user/password/database you set there.
 
 ```bash
 sudo tee /etc/homestead/secrets.env <<'EOF'
 INFISICAL_CLIENT_ID=placeholder
 INFISICAL_CLIENT_SECRET=placeholder
-POSTGRES_DSN=postgres://homestead:placeholder@localhost:5432/homestead?sslmode=disable
+POSTGRES_DSN=postgres://homestead:<the password you chose in Section 7>@127.0.0.1:5432/homestead?sslmode=disable
 EOF
 sudo chown root:homestead /etc/homestead/secrets.env
 sudo chmod 640 /etc/homestead/secrets.env
 ```
 
+`POSTGRES_DSN` must be a `postgres://` (or `postgresql://`) URL. The agent's migration step explicitly rejects other DSN forms (e.g. libpq's `host=... password=...` keyword/value style) at startup with a descriptive, credential-free error, rather than risk mishandling an unrecognized format.
+
 ---
 
-## 8. Install and start the systemd unit
+## 9. Install and start the systemd unit
 
 ```bash
 sudo cp /path/to/homestead/deploy/systemd/homestead.service /etc/systemd/system/homestead.service
@@ -166,7 +195,7 @@ homestead: manifest unchanged   (repeating every poll_interval)
 
 ---
 
-## 9. Testing the Milestone 1 acceptance criteria
+## 10. Testing the Milestone 1 acceptance criteria
 
 **Broken config (missing required field):**
 
@@ -194,7 +223,7 @@ Expect `missing required bootstrap environment variable(s): POSTGRES_DSN`. Resto
 
 ---
 
-## 10. Testing the Milestone 2 acceptance criteria
+## 11. Testing the Milestone 2 acceptance criteria
 
 **Detecting a real manifest change:** edit `manifest.yml` in the config repo (any field), commit, and push. Within one `poll_interval`, confirm the journal shows a new `manifest changed: <sha>, N stacks, M clusters` line with the new commit SHA.
 
@@ -224,7 +253,7 @@ Expect the agent to fail to start with a descriptive error naming the missing ke
 
 ---
 
-## 11. Testing the Milestone 3 acceptance criteria
+## 12. Testing the Milestone 3 acceptance criteria
 
 **Liveness endpoint:**
 
@@ -241,13 +270,13 @@ Expect `200` and the plain body `ok`. This should return `200` regardless of whe
 curl -s http://127.0.0.1:9090/status
 ```
 
-Expect `200`-shaped JSON like:
+Expect `200`-shaped JSON like (as of Milestone 4, `state_store` is also present alongside `config_provider`; see Section 13 for testing that field specifically):
 
 ```json
-{"status":"ok","config_provider":{"reachable":true,"last_poll_at":"2026-07-31T11:10:58Z","last_manifest_hash":"da87d16c..."}}
+{"status":"ok","config_provider":{"reachable":true,"last_poll_at":"2026-07-31T11:10:58Z","last_manifest_hash":"da87d16c..."},"state_store":{"reachable":true,"last_poll_at":"2026-07-31T11:10:59Z"}}
 ```
 
-`last_poll_at` is the timestamp of the last **successful** poll specifically, not merely the last attempt, so it should stay roughly within one `poll_interval` of "now" while the config provider is healthy.
+`config_provider.last_poll_at` is the timestamp of the last **successful** poll specifically, not merely the last attempt, so it should stay roughly within one `poll_interval` of "now" while the config provider is healthy. `state_store.last_poll_at` works differently: it's checked live on every `/status` request (a cheap database ping), not tied to a periodic poll, so it always reads close to "now" regardless of whether the state store is reachable.
 
 **Readiness endpoint, unreachable remote (`503`):**
 
@@ -261,8 +290,10 @@ curl -s http://127.0.0.1:9090/status
 Expect `503` with:
 
 ```json
-{"status":"degraded","config_provider":{"reachable":false,"last_poll_at":"<time of the last successful poll, not advancing>","last_manifest_hash":"<unchanged>"}}
+{"status":"degraded","config_provider":{"reachable":false,"last_poll_at":"<time of the last successful poll, not advancing>","last_manifest_hash":"<unchanged>"},"state_store":{"reachable":true,"last_poll_at":"<near now>"}}
 ```
+
+(`state_store` stays healthy in this test since only the config provider's remote was cut off; `status` goes to `"degraded"` and the HTTP code to `503` if **either** dependency is unreachable, not just when both are.)
 
 Confirm two things: `systemctl status homestead` still shows `active (running)` (a `GitOperationError` is recoverable, not fatal), and `last_poll_at` in the JSON is **not** advancing on each subsequent check, since it should only update on a successful poll. Restore the deploy key or network access afterward and confirm `/status` returns to `200`/`"reachable":true` within one poll interval.
 
@@ -293,6 +324,65 @@ Expect an error naming `health.port`. Restore `port: 9090` afterward.
 
 ---
 
+## 13. Testing the Milestone 4 acceptance criteria
+
+**Pipeline events accumulate as the agent polls:**
+
+```bash
+docker exec -it homestead-postgres psql -U homestead -d homestead -c \
+  "SELECT event_type, deployment_id, message, occurred_at FROM pipeline_events ORDER BY occurred_at DESC LIMIT 10;"
+```
+
+At this milestone the only writer is `manifest_validation_failed` (deployment-triggered events start in later milestones), so this table stays empty during normal healthy operation. That's expected; the next test is where it gets exercised.
+
+**Invalid manifest produces a durable event, not just a log line:**
+
+Push a commit that points a stack's `compose:` field at a file that doesn't exist (same setup as Section 11's Milestone 2 test), then re-run the query above. Expect exactly one new row: `event_type = manifest_validation_failed`, `deployment_id` is `NULL` (blank in `psql`'s default output), and `message` contains the same `compose file "..." not found` text the journal shows. Confirm it does **not** grow a new row on every subsequent poll while the manifest stays broken (Milestone 4's final review caught and fixed exactly this: the agent deduplicates repeated identical failures, only recording a new row when the failure signature actually changes, for example when it's fixed and then a different or the same failure recurs later).
+
+**State store readiness in `/status`:**
+
+```bash
+curl -s http://127.0.0.1:9090/status
+```
+
+Expect `"state_store":{"reachable":true,"last_poll_at":"<near now>"}` alongside `config_provider` (see Section 12 for the full JSON shape).
+
+**Killing Postgres degrades `/status` without crashing the agent:**
+
+```bash
+docker stop homestead-postgres
+sleep 2
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:9090/status
+curl -s http://127.0.0.1:9090/status
+```
+
+Expect `503` with `"state_store":{"reachable":false,...}`. Confirm `systemctl status homestead` still shows `active (running)`, since a state store outage degrades readiness only, it doesn't crash the agent. Restart Postgres and confirm recovery within a few seconds (state store reachability is checked live on every request, not on a periodic poll, so there's no "wait one poll interval" delay here):
+
+```bash
+docker start homestead-postgres
+sleep 2
+curl -s http://127.0.0.1:9090/status
+```
+
+**Postgres unreachable at startup (fatal, by design):**
+
+```bash
+docker stop homestead-postgres
+sudo systemctl restart homestead
+sudo journalctl -u homestead -n 20 --no-pager
+```
+
+Expect the agent to fail to start with a descriptive `state store unreachable` error, not a stack trace, and not a silent hang. This mirrors Section 11's SSH-key dependency check: startup connectivity to a required dependency is fatal, since the agent can't safely proceed without it. Restart Postgres and confirm a normal startup:
+
+```bash
+docker start homestead-postgres
+sleep 2
+sudo systemctl restart homestead
+sudo journalctl -u homestead -n 10 --no-pager
+```
+
+---
+
 ## Troubleshooting
 
 These are real failures encountered during install, kept here since they're likely to recur on a fresh host.
@@ -314,6 +404,14 @@ sudo chown -R homestead:homestead /var/lib/homestead/config
 ```
 
 The same class of problem shows up for the SSH key if it was generated as root instead of `sudo -u homestead`: check `ls -la /etc/homestead/ssh/` and `chown` it to `homestead:homestead` if needed.
+
+### `homestead: state store: preparing migration DSN: ...` or `POSTGRES_DSN must be a postgres:// URL`
+
+`POSTGRES_DSN` isn't in the `postgres://` (or `postgresql://`) URL form the agent's migration step requires; a libpq keyword/value DSN (`host=... user=... password=...`) or a typo'd scheme will trigger this. Fix `POSTGRES_DSN` in `/etc/homestead/secrets.env` to match the form shown in Section 8, then `sudo systemctl restart homestead`. The agent deliberately keeps this error message free of the actual DSN value, since it contains a password; if you need to double check the value, read it directly from `secrets.env`, don't expect it echoed in the journal.
+
+### `Dirty database version 1. ... Fix and force version` on startup
+
+This means a previous migration attempt failed partway through and golang-migrate marked the schema version dirty, refusing to proceed automatically (a safety measure against silently re-running a half-applied migration). This is uncommon, since the agent's migrations are written to be safely re-runnable, but if it happens: connect with `psql` and inspect the `schema_migrations` table (`SELECT * FROM schema_migrations;`) to see which version is marked dirty, manually verify the schema's actual state matches what that migration should have produced, and if so, clear the dirty flag (`UPDATE schema_migrations SET dirty = false;`) before restarting the agent. If the schema doesn't match, you likely need to manually complete or roll back the specific statement that failed; the migration SQL lives in `internal/providers/state/postgres/migrations/` in the `homestead` repo for reference.
 
 ### General pattern
 
