@@ -9,6 +9,7 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"strings"
@@ -20,9 +21,13 @@ import (
 // verifies this but never runs "docker swarm init" itself.
 func VerifySwarmActive(ctx context.Context) error {
 	cmd := exec.CommandContext(ctx, "docker", "info", "--format", "{{.Swarm.LocalNodeState}}")
-	output, err := cmd.CombinedOutput()
+	output, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("checking docker swarm state: %w: %s", err, output)
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			return fmt.Errorf("checking docker swarm state: %w: %s", err, exitErr.Stderr)
+		}
+		return fmt.Errorf("checking docker swarm state: %w", err)
 	}
 	return swarmStateReport(strings.TrimSpace(string(output)))
 }

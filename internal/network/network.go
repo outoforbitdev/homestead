@@ -8,27 +8,37 @@ import (
 	"context"
 	"fmt"
 	"os/exec"
+	"strings"
 )
 
-// EnsureNetwork confirms a Docker network named name exists, creating it
-// as an attachable overlay network if absent (technical-design.md Section
-// 13.3/13.4). Overlay is required for Docker Swarm stack services to
-// attach to it; attachable additionally allows a plain, non-service
-// container (such as the dedicated backup container, Section 12.7, not
-// yet implemented) to join it directly via "docker network connect" or
-// "docker run --network". Creating this network requires the local Docker
-// daemon to already be an active Swarm manager; callers are expected to
-// have already confirmed that (see docker.VerifySwarmActive), so this
-// function does not check it itself.
+// EnsureNetwork confirms a Docker network named name exists as an
+// attachable overlay network, creating it if absent. If a network with
+// this name already exists but is not an attachable overlay network (a
+// different driver, or overlay without --attachable), it returns a
+// descriptive error rather than silently proceeding, since diagnosing that
+// mismatch later (when something tries to join the network) would be far
+// less legible than catching it here at startup.
 func EnsureNetwork(ctx context.Context, name string) error {
-	inspectCmd := exec.CommandContext(ctx, "docker", "network", "inspect", name)
-	if err := inspectCmd.Run(); err == nil {
-		return nil
+	inspectCmd := exec.CommandContext(ctx, "docker", "network", "inspect", "--format", "{{.Driver}} {{.Attachable}}", "--", name)
+	output, err := inspectCmd.Output()
+	if err == nil {
+		fields := strings.Fields(strings.TrimSpace(string(output)))
+		var driver, attachable string
+		if len(fields) > 0 {
+			driver = fields[0]
+		}
+		if len(fields) > 1 {
+			attachable = fields[1]
+		}
+		if driver == "overlay" && attachable == "true" {
+			return nil
+		}
+		return fmt.Errorf("docker network %s already exists but is not an attachable overlay network (driver=%q attachable=%q); remove it manually or rename it before starting the agent", name, driver, attachable)
 	}
 
-	createCmd := exec.CommandContext(ctx, "docker", "network", "create", "--driver", "overlay", "--attachable", name)
-	if output, err := createCmd.CombinedOutput(); err != nil {
-		return fmt.Errorf("creating docker network %s: %w: %s", name, err, output)
+	createCmd := exec.CommandContext(ctx, "docker", "network", "create", "--driver", "overlay", "--attachable", "--", name)
+	if createOutput, createErr := createCmd.CombinedOutput(); createErr != nil {
+		return fmt.Errorf("creating docker network %s: %w: %s", name, createErr, createOutput)
 	}
 	return nil
 }

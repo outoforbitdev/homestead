@@ -29,9 +29,9 @@ import (
 	"github.com/outoforbitdev/homestead/internal/providers/state/postgres"
 )
 
-// homestead_backup is the fixed name of the network the agent ensures
-// exists on every startup (technical-design.md Section 13.3). It is not
-// configurable via agent.yml.
+// homesteadBackupNetwork is the fixed name of the network the agent
+// ensures exists on every startup (technical-design.md Section 13.3). It
+// is not configurable via agent.yml.
 const homesteadBackupNetwork = "homestead_backup"
 
 func main() {
@@ -51,8 +51,11 @@ func main() {
 		log.Fatalf("homestead: %v", err)
 	}
 
-	if err := docker.VerifySwarmActive(context.Background()); err != nil {
-		log.Fatalf("homestead: %v", err)
+	swarmCtx, swarmCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	swarmErr := docker.VerifySwarmActive(swarmCtx)
+	swarmCancel()
+	if swarmErr != nil {
+		log.Fatalf("homestead: %v", swarmErr)
 	}
 
 	dsn := os.Getenv("POSTGRES_DSN")
@@ -94,10 +97,6 @@ func main() {
 		log.Fatalf("homestead: %v", err)
 	}
 
-	if err := network.EnsureNetwork(context.Background(), homesteadBackupNetwork); err != nil {
-		log.Fatalf("homestead: %v", err)
-	}
-
 	registry.RegisterSecretProvider("infisical", func(rawConfig interface{}) (secret.SecretProvider, error) {
 		infisicalCfg, ok := rawConfig.(agentconfig.InfisicalConfig)
 		if !ok {
@@ -118,6 +117,13 @@ func main() {
 	secretProviderChecker, ok := secretProvider.(health.SecretProviderChecker)
 	if !ok {
 		log.Fatalf("homestead: secret provider %T does not support health checks (missing Ping method)", secretProvider)
+	}
+
+	networkCtx, networkCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	networkErr := network.EnsureNetwork(networkCtx, homesteadBackupNetwork)
+	networkCancel()
+	if networkErr != nil {
+		log.Fatalf("homestead: %v", networkErr)
 	}
 
 	status := health.NewStatus()
