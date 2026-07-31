@@ -5,6 +5,7 @@ package e2e
 import (
 	"context"
 	"fmt"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -28,6 +29,14 @@ var agentBinary string
 // startPostgresContainer in fixtures_test.go), so they never disrupt other
 // tests sharing this one.
 var sharedPostgresDSN string
+
+// sharedInfisicalURL points at a fake Infisical server (an in-process
+// httptest.Server, not real Infisical) started once by TestMain, giving
+// every test a working default secret provider without needing real
+// Infisical credentials or network access. Tests that need specific
+// seeded secrets or independent control start their own via
+// newFakeInfisicalServer instead.
+var sharedInfisicalURL string
 
 // TestMain builds the real agent binary and starts a shared postgres:16
 // container once for the whole package's test suite, tearing both down
@@ -85,6 +94,10 @@ func runTestMain(m *testing.M) int {
 		fmt.Fprintf(os.Stderr, "waiting for shared postgres container: %v\n", err)
 		return 1
 	}
+
+	sharedInfisicalServer := httptest.NewServer(fakeInfisicalHandler(map[string]string{}))
+	defer sharedInfisicalServer.Close()
+	sharedInfisicalURL = sharedInfisicalServer.URL
 
 	return m.Run()
 }

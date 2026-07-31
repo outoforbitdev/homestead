@@ -65,8 +65,8 @@ func TestE2E_StatusReportsHealthyWhenAllDependenciesReachable(t *testing.T) {
 	agent.waitForLine(t, "manifest changed:", 10*time.Second)
 
 	body := waitForStatusCondition(t, healthPort, 5*time.Second, func(s statusResponse) bool {
-		return s.Status == "ok" && s.ConfigProvider.Reachable && s.StateStore.Reachable
-	}, `status "ok" with both dependencies reachable`)
+		return s.Status == "ok" && s.ConfigProvider.Reachable && s.StateStore.Reachable && s.SecretProvider.Reachable
+	}, `status "ok" with all three dependencies reachable`)
 
 	if body.ConfigProvider.LastManifestHash == "" {
 		t.Error("config_provider.last_manifest_hash is empty, want the current manifest SHA")

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -112,6 +113,44 @@ func newSSHKey(t *testing.T) string {
 	return keyPath
 }
 
+// fakeInfisicalHandler returns an http.Handler implementing just enough of
+// Infisical's real REST API (Universal Auth login, list secrets) for the
+// real agent binary's Infisical client code to exercise against, without
+// needing a real Infisical instance. It accepts any client ID/secret.
+func fakeInfisicalHandler(secrets map[string]string) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/v1/auth/universal-auth/login", func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]interface{}{
+			"accessToken": "fake-e2e-token",
+			"expiresIn":   3600,
+		})
+	})
+	mux.HandleFunc("/api/v4/secrets", func(w http.ResponseWriter, r *http.Request) {
+		type rawSecret struct {
+			SecretKey   string `json:"secretKey"`
+			SecretValue string `json:"secretValue"`
+		}
+		list := make([]rawSecret, 0, len(secrets))
+		for k, v := range secrets {
+			list = append(list, rawSecret{SecretKey: k, SecretValue: v})
+		}
+		json.NewEncoder(w).Encode(map[string]interface{}{"secrets": list})
+	})
+	return mux
+}
+
+// newFakeInfisicalServer starts a fake Infisical server seeded with the
+// given secrets, closed automatically at test cleanup. Use this when a
+// test needs specific seeded secrets or its own independent server
+// instance; tests that just need a working default should rely on
+// sharedInfisicalURL instead.
+func newFakeInfisicalServer(t *testing.T, secrets map[string]string) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(fakeInfisicalHandler(secrets))
+	t.Cleanup(server.Close)
+	return server
+}
+
 // agentConfigOptions configures writeAgentConfig's generated agent.yml.
 type agentConfigOptions struct {
 	repoURL           string
@@ -120,6 +159,8 @@ type agentConfigOptions struct {
 	pollInterval      string
 	healthBindAddress string
 	healthPort        int
+	secretProviderURL string
+	secretEnvironment string
 }
 
 // writeAgentConfig writes an agent.yml reflecting opts, applying the same
@@ -133,6 +174,12 @@ func writeAgentConfig(t *testing.T, opts agentConfigOptions) string {
 	}
 	if opts.healthBindAddress == "" {
 		opts.healthBindAddress = "127.0.0.1"
+	}
+	if opts.secretProviderURL == "" {
+		opts.secretProviderURL = sharedInfisicalURL
+	}
+	if opts.secretEnvironment == "" {
+		opts.secretEnvironment = "prod"
 	}
 
 	dir := t.TempDir()
@@ -149,7 +196,8 @@ func writeAgentConfig(t *testing.T, opts agentConfigOptions) string {
 secret_provider:
   type: infisical
   infisical:
-    url: https://infisical.example.com
+    url: %s
+    environment: %s
 
 state_store:
   type: postgres
@@ -159,7 +207,7 @@ log_level: info
 health:
   bind_address: %s
   port: %d
-`, opts.repoURL, opts.localPath, opts.sshKeyPath, opts.pollInterval, opts.healthBindAddress, opts.healthPort)
+`, opts.repoURL, opts.localPath, opts.sshKeyPath, opts.pollInterval, opts.secretProviderURL, opts.secretEnvironment, opts.healthBindAddress, opts.healthPort)
 
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("writing agent.yml: %v", err)
@@ -236,11 +284,12 @@ type dependencyStatus struct {
 
 // statusResponse mirrors GET /status's JSON body shape
 // (technical-design.md Section 4.6, extended by Milestone 4 with
-// state_store).
+// state_store and Milestone 5 with secret_provider).
 type statusResponse struct {
 	Status         string           `json:"status"`
 	ConfigProvider dependencyStatus `json:"config_provider"`
 	StateStore     dependencyStatus `json:"state_store"`
+	SecretProvider dependencyStatus `json:"secret_provider"`
 }
 
 // getStatus fetches GET /status from the agent's health server on port,
