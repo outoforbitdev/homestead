@@ -50,6 +50,17 @@ CREATE TABLE backup_records (
 -- Portal read-only role (technical-design.md Section 8.3). Created with no
 -- password: an operator must ALTER ROLE ... PASSWORD '...' before Phase 2
 -- can use it. Nothing in Phase 1 depends on the role being able to log in.
-CREATE ROLE homestead_portal LOGIN;
+--
+-- Roles live at the PostgreSQL cluster level, not per-database, so this
+-- must be guarded: an operator may have already created this role
+-- following technical-design.md Section 8.3's own example, or a second
+-- Homestead database may share this cluster.
+DO $$
+BEGIN
+    IF NOT EXISTS (SELECT FROM pg_roles WHERE rolname = 'homestead_portal') THEN
+        CREATE ROLE homestead_portal LOGIN;
+    END IF;
+END
+$$;
 GRANT SELECT ON ALL TABLES IN SCHEMA public TO homestead_portal;
 ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO homestead_portal;

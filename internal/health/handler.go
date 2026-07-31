@@ -7,6 +7,19 @@ import (
 	"time"
 )
 
+// pingTimeout bounds how long a single /status request will wait on the
+// state store's Ping before treating it as unreachable. It is derived
+// from the request context rather than relied on alone, so a client
+// disconnect still cancels the ping promptly. Bounding it independently of
+// http.Server.WriteTimeout prevents a hung (not just refused) database
+// from holding a connection pool slot open for the full request timeout,
+// which would otherwise starve the agent's own writes that share the pool.
+//
+// This is a var rather than a const so tests can shorten it to keep a
+// simulated-timeout test fast, without waiting out the real production
+// duration.
+var pingTimeout = 2 * time.Second
+
 // StateStoreChecker reports whether the state store is currently
 // reachable. *pgxpool.Pool (github.com/jackc/pgx/v5/pgxpool) satisfies
 // this interface via its own Ping method, so it can be passed directly
@@ -51,7 +64,9 @@ func handleStatus(status *Status, stateStore StateStoreChecker) http.HandlerFunc
 		cp := status.ConfigProvider()
 
 		now := time.Now().UTC()
-		ssReachable := stateStore.Ping(r.Context()) == nil
+		pingCtx, cancel := context.WithTimeout(r.Context(), pingTimeout)
+		ssReachable := stateStore.Ping(pingCtx) == nil
+		cancel()
 		ss := StateStoreStatus{
 			DependencyStatus: DependencyStatus{
 				Reachable:  ssReachable,

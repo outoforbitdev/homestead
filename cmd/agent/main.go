@@ -94,7 +94,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	lastHash := pollManifest(ctx, configProvider, stateStore, status, "")
+	lastHash, lastValidationFailure := pollManifest(ctx, configProvider, stateStore, status, "", "")
 
 	log.Println("homestead: agent running")
 
@@ -109,7 +109,7 @@ pollLoop:
 		case err := <-healthErrCh:
 			log.Fatalf("homestead: health server error: %v", err)
 		case <-ticker.C:
-			lastHash = pollManifest(ctx, configProvider, stateStore, status, lastHash)
+			lastHash, lastValidationFailure = pollManifest(ctx, configProvider, stateStore, status, lastHash, lastValidationFailure)
 		}
 	}
 
@@ -123,15 +123,19 @@ pollLoop:
 }
 
 // pollManifest calls Fetch once, records the outcome in status, logs the
-// outcome, and returns the hash to use as lastHash on the next call. A
+// outcome, and returns the hash to use as lastHash and the validation
+// failure signature to use as lastValidationFailure on the next call. A
 // *git.DependencyError is fatal (technical-design.md Section 6.3). A
 // *git.GitOperationError marks the config provider unreachable in status
 // but is otherwise recoverable. Any other error is a manifest parse or
 // validation failure: the config provider is marked reachable (the remote
-// itself was fine), the failure is recorded via stateStore.RecordEvent
-// with no associated deployment, and lastHash is left unchanged so the
-// agent keeps operating on the last valid manifest.
-func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvider, stateStore state.StateStore, status *health.Status, lastHash string) string {
+// itself was fine), the failure is logged every time it occurs, but it is
+// only recorded via stateStore.RecordEvent when its message differs from
+// lastValidationFailure, so a manifest that stays broken across many poll
+// intervals produces one pipeline_events row instead of one per poll.
+// lastHash is left unchanged on any error so the agent keeps operating on
+// the last valid manifest.
+func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvider, stateStore state.StateStore, status *health.Status, lastHash, lastValidationFailure string) (string, string) {
 	m, hash, err := configProvider.Fetch(ctx, lastHash)
 	if err != nil {
 		var depErr *git.DependencyError
@@ -142,34 +146,47 @@ func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvi
 		if errors.As(err, &gitOpErr) {
 			status.RecordConfigProviderPoll(false, lastHash)
 			log.Printf("homestead: config_fetch_failed: %v", err)
-			return lastHash
+			return lastHash, lastValidationFailure
 		}
 		status.RecordConfigProviderPoll(true, lastHash)
-		recordManifestValidationFailure(ctx, stateStore, err)
-		return lastHash
+		newValidationFailure := recordManifestValidationFailure(ctx, stateStore, err, lastValidationFailure)
+		return lastHash, newValidationFailure
 	}
 	if m == nil {
 		status.RecordConfigProviderPoll(true, lastHash)
 		log.Println("homestead: manifest unchanged")
-		return lastHash
+		return lastHash, lastValidationFailure
 	}
 	status.RecordConfigProviderPoll(true, hash)
 	log.Printf("homestead: manifest changed: %s, %d stacks, %d clusters", hash, len(m.Stacks), len(m.DatabaseClusters))
-	return hash
+	return hash, lastValidationFailure
 }
 
 // recordManifestValidationFailure logs a manifest parse or validation
-// failure and records it as a pipeline_event with no associated
-// deployment (technical-design.md Section 9.4), since the failure occurs
-// at the config-fetch level, before any deployment sequence begins.
-func recordManifestValidationFailure(ctx context.Context, stateStore state.StateStore, fetchErr error) {
+// failure on every occurrence, but only records it as a pipeline_event
+// with no associated deployment (technical-design.md Section 9.4) when
+// fetchErr's message differs from lastValidationFailure, since the
+// failure occurs at the config-fetch level, before any deployment
+// sequence begins. It returns the failure signature to use as
+// lastValidationFailure on the next call: fetchErr's message if this
+// occurrence was newly recorded, otherwise the unchanged
+// lastValidationFailure.
+func recordManifestValidationFailure(ctx context.Context, stateStore state.StateStore, fetchErr error, lastValidationFailure string) string {
 	log.Printf("homestead: manifest_validation_failed: %v", fetchErr)
+
+	message := fetchErr.Error()
+	if message == lastValidationFailure {
+		return lastValidationFailure
+	}
+
 	event := state.PipelineEvent{
 		EventType:  "manifest_validation_failed",
-		Message:    fetchErr.Error(),
+		Message:    message,
 		OccurredAt: time.Now().UTC(),
 	}
 	if recErr := stateStore.RecordEvent(ctx, "", event); recErr != nil {
 		log.Printf("homestead: failed to record manifest_validation_failed event: %v", recErr)
+		return lastValidationFailure
 	}
+	return message
 }

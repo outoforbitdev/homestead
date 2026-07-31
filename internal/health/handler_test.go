@@ -7,14 +7,26 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 )
 
-// fakeStateStoreChecker is a test double for StateStoreChecker.
+// fakeStateStoreChecker is a test double for StateStoreChecker. If block
+// is non-zero, Ping waits for that long or until ctx is cancelled,
+// whichever comes first, so tests can simulate a hung database without
+// waiting out the full block duration once a timeout fires.
 type fakeStateStoreChecker struct {
-	err error
+	err   error
+	block time.Duration
 }
 
 func (f fakeStateStoreChecker) Ping(ctx context.Context) error {
+	if f.block > 0 {
+		select {
+		case <-time.After(f.block):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
 	return f.err
 }
 
@@ -127,6 +139,44 @@ func TestHandleStatus_StateStoreUnreachableReturns503(t *testing.T) {
 	}
 	if !body.ConfigProvider.Reachable {
 		t.Error("body.ConfigProvider.Reachable = false, want true (only the state store is unreachable in this test)")
+	}
+}
+
+// TestHandleStatus_HungStateStorePingTimesOutPromptly confirms that a
+// state store whose Ping hangs does not block the /status response for
+// the full hang duration: handleStatus bounds the ping with its own
+// timeout (Finding 2 of the Milestone 4 final review), independent of the
+// request context, so a hung database is reported as unreachable quickly
+// rather than exhausting the connection pool by holding a slot open.
+func TestHandleStatus_HungStateStorePingTimesOutPromptly(t *testing.T) {
+	original := pingTimeout
+	pingTimeout = 50 * time.Millisecond
+	defer func() { pingTimeout = original }()
+
+	status := NewStatus()
+	status.RecordConfigProviderPoll(true, "abc123")
+
+	req := httptest.NewRequest(http.MethodGet, "/status", nil)
+	rec := httptest.NewRecorder()
+
+	start := time.Now()
+	Handler(status, fakeStateStoreChecker{block: 500 * time.Millisecond}).ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if elapsed > 300*time.Millisecond {
+		t.Errorf("handleStatus took %v, want well under the fake's 500ms block duration since the ping should have timed out at ~50ms", elapsed)
+	}
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+
+	var body statusResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("unmarshaling response body: %v", err)
+	}
+	if body.StateStore.Reachable {
+		t.Error("body.StateStore.Reachable = true, want false for a hung ping that exceeded pingTimeout")
 	}
 }
 

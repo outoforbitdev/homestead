@@ -44,10 +44,22 @@ func RunMigrations(dsn string) error {
 
 // toPgx5URL rewrites dsn's scheme to "pgx5", the scheme the golang-migrate
 // pgx/v5 database driver registers itself under.
+//
+// url.Parse does not reject many malformed or non-URL-style inputs, such
+// as a libpq keyword/value DSN (e.g. "host=... password=..."), so a
+// scheme check is required to catch those rather than silently producing
+// a garbage pgx5:// URL. The url.Parse error itself is deliberately not
+// wrapped with %w: a *url.Error's message embeds the original DSN
+// (including any password it contains), and that message could otherwise
+// reach a fatal log line. The scheme-mismatch error is safe to include
+// since it names only the scheme, not the full DSN.
 func toPgx5URL(dsn string) (string, error) {
 	u, err := url.Parse(dsn)
 	if err != nil {
-		return "", fmt.Errorf("parsing DSN: %w", err)
+		return "", errors.New("parsing DSN")
+	}
+	if u.Scheme != "postgres" && u.Scheme != "postgresql" {
+		return "", fmt.Errorf("POSTGRES_DSN must be a postgres:// URL, got scheme %q", u.Scheme)
 	}
 	u.Scheme = "pgx5"
 	return u.String(), nil

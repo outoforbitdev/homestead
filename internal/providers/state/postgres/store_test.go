@@ -166,9 +166,10 @@ func TestStore_RecordEvent_WithoutDeployment(t *testing.T) {
 	defer pool.Close()
 	ctx := context.Background()
 
+	message := fmt.Sprintf("stacks[myapp]: compose file not found (%s)", uniqueName(t))
 	event := state.PipelineEvent{
 		EventType:  "manifest_validation_failed",
-		Message:    "stacks[myapp]: compose file not found",
+		Message:    message,
 		OccurredAt: time.Now().UTC(),
 	}
 	if err := store.RecordEvent(ctx, "", event); err != nil {

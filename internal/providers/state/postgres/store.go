@@ -27,15 +27,22 @@ func NewStore(pool *pgxpool.Pool) *Store {
 	return &Store{pool: pool}
 }
 
-// RecordDeployment implements state.StateStore.RecordDeployment.
+// RecordDeployment implements state.StateStore.RecordDeployment. If
+// d.StartedAt is the zero time.Time, the column default (now()) is used
+// instead of persisting the zero value.
 func (s *Store) RecordDeployment(ctx context.Context, d state.Deployment) (string, error) {
+	var startedAt *time.Time
+	if !d.StartedAt.IsZero() {
+		startedAt = &d.StartedAt
+	}
+
 	const query = `
-		INSERT INTO deployments (stack_name, service_name, manifest_hash, image, status, retry_count)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO deployments (stack_name, service_name, manifest_hash, image, status, retry_count, started_at)
+		VALUES ($1, $2, $3, $4, $5, $6, COALESCE($7, now()))
 		RETURNING id
 	`
 	var id string
-	err := s.pool.QueryRow(ctx, query, d.StackName, d.ServiceName, d.ManifestHash, d.Image, d.Status, d.RetryCount).Scan(&id)
+	err := s.pool.QueryRow(ctx, query, d.StackName, d.ServiceName, d.ManifestHash, d.Image, d.Status, d.RetryCount, startedAt).Scan(&id)
 	if err != nil {
 		return "", fmt.Errorf("recording deployment: %w", err)
 	}
@@ -45,6 +52,9 @@ func (s *Store) RecordDeployment(ctx context.Context, d state.Deployment) (strin
 // UpdateDeployment implements state.StateStore.UpdateDeployment. A nil
 // outcome updates only status, leaving retry_count and completed_at
 // unchanged.
+//
+// Note: outcome.Error is not currently persisted to the deployments row;
+// there is no column for it, and adding one is out of scope for this fix.
 func (s *Store) UpdateDeployment(ctx context.Context, id string, status state.DeploymentStatus, outcome *state.DeploymentOutcome) error {
 	var (
 		retryCount  *int
@@ -88,11 +98,16 @@ func (s *Store) RecordEvent(ctx context.Context, deploymentID string, event stat
 		depID = &deploymentID
 	}
 
+	var occurredAt *time.Time
+	if !event.OccurredAt.IsZero() {
+		occurredAt = &event.OccurredAt
+	}
+
 	const query = `
-		INSERT INTO pipeline_events (deployment_id, event_type, message, metadata)
-		VALUES ($1, $2, $3, $4)
+		INSERT INTO pipeline_events (deployment_id, event_type, message, metadata, occurred_at)
+		VALUES ($1, $2, $3, $4, COALESCE($5, now()))
 	`
-	if _, err := s.pool.Exec(ctx, query, depID, event.EventType, event.Message, metadataJSON); err != nil {
+	if _, err := s.pool.Exec(ctx, query, depID, event.EventType, event.Message, metadataJSON, occurredAt); err != nil {
 		return fmt.Errorf("recording pipeline event: %w", err)
 	}
 	return nil
