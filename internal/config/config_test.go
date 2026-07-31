@@ -300,6 +300,65 @@ func TestLoad_FileNotFound(t *testing.T) {
 	}
 }
 
+func TestLoad_DefaultsApplied_InfisicalEnvironment(t *testing.T) {
+	const minimalConfig = `
+config_provider:
+  type: git
+  git:
+    repo_url: git@github.com:outoforbitdev/config-applications.git
+    local_path: /var/lib/homestead/config
+    ssh_key_path: /etc/homestead/ssh/id_ed25519
+
+secret_provider:
+  type: infisical
+  infisical:
+    url: https://infisical.mylab.com
+
+state_store:
+  type: postgres
+`
+	path := writeTempConfig(t, minimalConfig)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() returned unexpected error: %v", err)
+	}
+
+	if cfg.SecretProvider.Infisical.Environment != "prod" {
+		t.Errorf("default SecretProvider.Infisical.Environment = %q, want %q", cfg.SecretProvider.Infisical.Environment, "prod")
+	}
+}
+
+func TestLoad_InfisicalEnvironmentExplicitValuePreserved(t *testing.T) {
+	const withEnvironment = `
+config_provider:
+  type: git
+  git:
+    repo_url: git@github.com:outoforbitdev/config-applications.git
+    local_path: /var/lib/homestead/config
+    ssh_key_path: /etc/homestead/ssh/id_ed25519
+
+secret_provider:
+  type: infisical
+  infisical:
+    url: https://infisical.mylab.com
+    environment: staging
+
+state_store:
+  type: postgres
+`
+	path := writeTempConfig(t, withEnvironment)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() returned unexpected error: %v", err)
+	}
+
+	if cfg.SecretProvider.Infisical.Environment != "staging" {
+		t.Errorf("SecretProvider.Infisical.Environment = %q, want %q (explicit value must not be overwritten by the default)", cfg.SecretProvider.Infisical.Environment, "staging")
+	}
+}
+
 func contains(haystack, needle string) bool {
 	return len(haystack) >= len(needle) && (func() bool {
 		for i := 0; i+len(needle) <= len(haystack); i++ {

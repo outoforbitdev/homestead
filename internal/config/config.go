@@ -65,7 +65,8 @@ type SecretProviderConfig struct {
 // InfisicalConfig is the secret_provider.infisical section of agent.yml, used
 // when secret_provider.type is "infisical".
 type InfisicalConfig struct {
-	URL string `yaml:"url"`
+	URL         string `yaml:"url"`
+	Environment string `yaml:"environment"`
 }
 
 // StateStoreConfig is the state_store section of agent.yml, selecting and
@@ -136,6 +137,9 @@ func (c *AgentConfig) applyDefaults() {
 	}
 	if c.Health.Port == 0 {
 		c.Health.Port = 9090
+	}
+	if c.SecretProvider.Infisical.Environment == "" {
+		c.SecretProvider.Infisical.Environment = "prod"
 	}
 }
 
