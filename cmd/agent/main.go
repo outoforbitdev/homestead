@@ -132,9 +132,14 @@ pollLoop:
 // itself was fine), the failure is logged every time it occurs, but it is
 // only recorded via stateStore.RecordEvent when its message differs from
 // lastValidationFailure, so a manifest that stays broken across many poll
-// intervals produces one pipeline_events row instead of one per poll.
-// lastHash is left unchanged on any error so the agent keeps operating on
-// the last valid manifest.
+// intervals produces one pipeline_events row instead of one per poll. On
+// either success path (manifest unchanged or changed-and-valid), the
+// returned validation-failure signature is reset to "" so that if the same
+// failure message recurs later (e.g. a bad revert reintroducing a
+// previously-fixed problem), it is treated as a new, distinct incident and
+// recorded again rather than being silently deduplicated against the old
+// occurrence. lastHash is left unchanged on any error so the agent keeps
+// operating on the last valid manifest.
 func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvider, stateStore state.StateStore, status *health.Status, lastHash, lastValidationFailure string) (string, string) {
 	m, hash, err := configProvider.Fetch(ctx, lastHash)
 	if err != nil {
@@ -155,11 +160,11 @@ func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvi
 	if m == nil {
 		status.RecordConfigProviderPoll(true, lastHash)
 		log.Println("homestead: manifest unchanged")
-		return lastHash, lastValidationFailure
+		return lastHash, ""
 	}
 	status.RecordConfigProviderPoll(true, hash)
 	log.Printf("homestead: manifest changed: %s, %d stacks, %d clusters", hash, len(m.Stacks), len(m.DatabaseClusters))
-	return hash, lastValidationFailure
+	return hash, ""
 }
 
 // recordManifestValidationFailure logs a manifest parse or validation
