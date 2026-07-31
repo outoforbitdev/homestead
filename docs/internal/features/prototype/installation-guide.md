@@ -1,6 +1,6 @@
 # Homestead Agent: Installation and Testing Guide
 
-**Status:** Covers Milestone 1 (Agent Skeleton, Configuration Loading, and Provider Interfaces) and Milestone 2 (Git Config Provider and Manifest Parsing). Updated as later milestones land.
+**Status:** Covers Milestone 1 (Agent Skeleton, Configuration Loading, and Provider Interfaces), Milestone 2 (Git Config Provider and Manifest Parsing), and Milestone 3 (Local Health/Status Endpoint). Updated as later milestones land.
 
 **Audience:** Whoever is installing the agent binary on the real home lab host and verifying each milestone's acceptance criteria.
 
@@ -115,10 +115,16 @@ state_store:
   type: postgres
 
 log_level: info
+
+health:
+  bind_address: 127.0.0.1
+  port: 9090
 EOF
 ```
 
 Every field under `config_provider.git` is required as of Milestone 1's validation (`repo_url`, `local_path`, `ssh_key_path`). `poll_interval` defaults to `60s` if omitted.
+
+`health.bind_address` and `health.port` are shown explicitly here but are also the defaults if the `health:` block is omitted entirely. As of Milestone 3, `health.bind_address` is validated and **must** be a loopback address (`127.0.0.1` or `::1`); anything else is rejected at startup, since the `/health` and `/status` endpoints are unauthenticated by design.
 
 ---
 
@@ -215,6 +221,75 @@ sudo journalctl -u homestead -n 20 --no-pager
 ```
 
 Expect the agent to fail to start with a descriptive error naming the missing key file, not a stack trace. This is a deliberate difference from a bad manifest: SSH key, local path, and remote reachability problems are checked once at startup and are treated as fatal, since deployment can't safely proceed at all without them. Restore the correct path afterward.
+
+---
+
+## 11. Testing the Milestone 3 acceptance criteria
+
+**Liveness endpoint:**
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:9090/health
+curl -s http://127.0.0.1:9090/health
+```
+
+Expect `200` and the plain body `ok`. This should return `200` regardless of whether the config provider is currently reachable; `/health` never reflects dependency state.
+
+**Readiness endpoint, healthy state:**
+
+```bash
+curl -s http://127.0.0.1:9090/status
+```
+
+Expect `200`-shaped JSON like:
+
+```json
+{"status":"ok","config_provider":{"reachable":true,"last_poll_at":"2026-07-31T11:10:58Z","last_manifest_hash":"da87d16c..."}}
+```
+
+`last_poll_at` is the timestamp of the last **successful** poll specifically, not merely the last attempt, so it should stay roughly within one `poll_interval` of "now" while the config provider is healthy.
+
+**Readiness endpoint, unreachable remote (`503`):**
+
+Temporarily revoke the agent's deploy key on the config repo (GitHub: Settings -> Deploy keys -> Delete), or otherwise cut off network access to the remote, then wait past a couple of poll intervals:
+
+```bash
+curl -s -o /dev/null -w "%{http_code}\n" http://127.0.0.1:9090/status
+curl -s http://127.0.0.1:9090/status
+```
+
+Expect `503` with:
+
+```json
+{"status":"degraded","config_provider":{"reachable":false,"last_poll_at":"<time of the last successful poll, not advancing>","last_manifest_hash":"<unchanged>"}}
+```
+
+Confirm two things: `systemctl status homestead` still shows `active (running)` (a `GitOperationError` is recoverable, not fatal), and `last_poll_at` in the JSON is **not** advancing on each subsequent check, since it should only update on a successful poll. Restore the deploy key or network access afterward and confirm `/status` returns to `200`/`"reachable":true` within one poll interval.
+
+**Bind address validation (new in Milestone 3):**
+
+```bash
+sudo sed -i 's/bind_address: 127.0.0.1/bind_address: 0.0.0.0/' /etc/homestead/agent.yml
+sudo systemctl restart homestead
+sudo journalctl -u homestead -n 20 --no-pager
+```
+
+Expect the agent to fail to start with an error naming `health.bind_address` and mentioning that it must be a loopback address, not a stack trace, and not a silently-started server listening on all interfaces. Restore `127.0.0.1` afterward:
+
+```bash
+sudo sed -i 's/bind_address: 0.0.0.0/bind_address: 127.0.0.1/' /etc/homestead/agent.yml
+sudo systemctl restart homestead
+```
+
+Also confirm an out-of-range port is rejected the same way:
+
+```bash
+sudo sed -i 's/port: 9090/port: 0/' /etc/homestead/agent.yml
+sudo systemctl restart homestead
+sudo journalctl -u homestead -n 20 --no-pager
+```
+
+Expect an error naming `health.port`. Restore `port: 9090` afterward.
 
 ---
 
