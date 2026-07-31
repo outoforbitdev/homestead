@@ -10,7 +10,7 @@ import (
 )
 
 func TestServer_HealthEndpointServesOverRealHTTP(t *testing.T) {
-	server, err := NewServer("127.0.0.1", 0, NewStatus(), fakeStateStoreChecker{})
+	server, err := NewServer("127.0.0.1", 0, NewStatus(), fakeStateStoreChecker{}, &fakeSecretProviderChecker{})
 	if err != nil {
 		t.Fatalf("NewServer() returned unexpected error: %v", err)
 	}
@@ -41,7 +41,7 @@ func TestServer_HealthEndpointServesOverRealHTTP(t *testing.T) {
 }
 
 func TestServer_BindFailureReturnsDescriptiveError(t *testing.T) {
-	first, err := NewServer("127.0.0.1", 0, NewStatus(), fakeStateStoreChecker{})
+	first, err := NewServer("127.0.0.1", 0, NewStatus(), fakeStateStoreChecker{}, &fakeSecretProviderChecker{})
 	if err != nil {
 		t.Fatalf("first NewServer() returned unexpected error: %v", err)
 	}
@@ -60,13 +60,13 @@ func TestServer_BindFailureReturnsDescriptiveError(t *testing.T) {
 		t.Fatalf("parsing port %q: %v", portStr, err)
 	}
 
-	if _, err := NewServer("127.0.0.1", port, NewStatus(), fakeStateStoreChecker{}); err == nil {
+	if _, err := NewServer("127.0.0.1", port, NewStatus(), fakeStateStoreChecker{}, &fakeSecretProviderChecker{}); err == nil {
 		t.Fatal("second NewServer() on an already-bound port returned nil error, want a bind error")
 	}
 }
 
 func TestServer_ShutdownStopsServing(t *testing.T) {
-	server, err := NewServer("127.0.0.1", 0, NewStatus(), fakeStateStoreChecker{})
+	server, err := NewServer("127.0.0.1", 0, NewStatus(), fakeStateStoreChecker{}, &fakeSecretProviderChecker{})
 	if err != nil {
 		t.Fatalf("NewServer() returned unexpected error: %v", err)
 	}

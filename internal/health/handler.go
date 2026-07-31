@@ -28,23 +28,31 @@ type StateStoreChecker interface {
 	Ping(ctx context.Context) error
 }
 
+// SecretProviderChecker is satisfied by any secret provider that can be
+// pinged for reachability, structurally satisfied by
+// *infisical.Provider without an explicit import.
+type SecretProviderChecker interface {
+	Ping(ctx context.Context) error
+}
+
 // statusResponse is the JSON body returned by GET /status. Later
-// milestones add secret_provider and backup_container fields to this same
-// struct as those providers land.
+// milestones add backup_container fields to this same struct as that
+// provider lands.
 type statusResponse struct {
 	Status         string               `json:"status"`
 	ConfigProvider ConfigProviderStatus `json:"config_provider"`
 	StateStore     StateStoreStatus     `json:"state_store"`
+	SecretProvider SecretProviderStatus `json:"secret_provider"`
 }
 
 // Handler returns an http.Handler serving GET /health and GET /status
-// against status and stateStore (technical-design.md Section 4.6). Both
-// endpoints are read-only and unauthenticated, consistent with the server
-// being bound to loopback only.
-func Handler(status *Status, stateStore StateStoreChecker) http.Handler {
+// against status, stateStore, and secretProvider (technical-design.md
+// Section 4.6). Both endpoints are read-only and unauthenticated,
+// consistent with the server being bound to loopback only.
+func Handler(status *Status, stateStore StateStoreChecker, secretProvider SecretProviderChecker) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", handleHealth)
-	mux.HandleFunc("/status", handleStatus(status, stateStore))
+	mux.HandleFunc("/status", handleStatus(status, stateStore, secretProvider))
 	return mux
 }
 
@@ -59,7 +67,7 @@ func handleHealth(w http.ResponseWriter, r *http.Request) {
 // handleStatus returns a handler reporting readiness and dependency
 // detail. It responds 200 OK only if every dependency is reachable, or
 // 503 Service Unavailable with the same JSON body otherwise.
-func handleStatus(status *Status, stateStore StateStoreChecker) http.HandlerFunc {
+func handleStatus(status *Status, stateStore StateStoreChecker, secretProvider SecretProviderChecker) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cp := status.ConfigProvider()
 
@@ -74,14 +82,21 @@ func handleStatus(status *Status, stateStore StateStoreChecker) http.HandlerFunc
 			},
 		}
 
+		spCtx, spCancel := context.WithTimeout(r.Context(), pingTimeout)
+		spErr := secretProvider.Ping(spCtx)
+		spCancel()
+		status.RecordSecretProviderPoll(spErr == nil)
+		sp := status.SecretProvider()
+
 		resp := statusResponse{
 			Status:         "ok",
 			ConfigProvider: cp,
 			StateStore:     ss,
+			SecretProvider: sp,
 		}
 
 		code := http.StatusOK
-		if !cp.Reachable || !ss.Reachable {
+		if !cp.Reachable || !ss.Reachable || !sp.Reachable {
 			resp.Status = "degraded"
 			code = http.StatusServiceUnavailable
 		}

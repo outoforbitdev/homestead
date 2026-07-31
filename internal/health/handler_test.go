@@ -30,11 +30,31 @@ func (f fakeStateStoreChecker) Ping(ctx context.Context) error {
 	return f.err
 }
 
+// fakeSecretProviderChecker is a test double for SecretProviderChecker. If
+// block is non-zero, Ping waits for that long or until ctx is cancelled,
+// whichever comes first, so tests can simulate a hung secret provider
+// without waiting out the full block duration once a timeout fires.
+type fakeSecretProviderChecker struct {
+	err   error
+	block time.Duration
+}
+
+func (f *fakeSecretProviderChecker) Ping(ctx context.Context) error {
+	if f.block > 0 {
+		select {
+		case <-time.After(f.block):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return f.err
+}
+
 func TestHandleHealth_ReturnsOK(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
 
-	Handler(NewStatus(), fakeStateStoreChecker{}).ServeHTTP(rec, req)
+	Handler(NewStatus(), fakeStateStoreChecker{}, &fakeSecretProviderChecker{}).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
@@ -51,7 +71,7 @@ func TestHandleHealth_IgnoresDependencyState(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	rec := httptest.NewRecorder()
 
-	Handler(status, fakeStateStoreChecker{err: errors.New("db down")}).ServeHTTP(rec, req)
+	Handler(status, fakeStateStoreChecker{err: errors.New("db down")}, &fakeSecretProviderChecker{}).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Errorf("status = %d, want %d even when dependencies are unreachable", rec.Code, http.StatusOK)
@@ -64,11 +84,12 @@ func TestHandleHealth_IgnoresDependencyState(t *testing.T) {
 func TestHandleStatus_AllReachableReturnsOK(t *testing.T) {
 	status := NewStatus()
 	status.RecordConfigProviderPoll(true, "abc123")
+	status.RecordSecretProviderPoll(true)
 
 	req := httptest.NewRequest(http.MethodGet, "/status", nil)
 	rec := httptest.NewRecorder()
 
-	Handler(status, fakeStateStoreChecker{}).ServeHTTP(rec, req)
+	Handler(status, fakeStateStoreChecker{}, &fakeSecretProviderChecker{}).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusOK {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusOK)
@@ -90,6 +111,9 @@ func TestHandleStatus_AllReachableReturnsOK(t *testing.T) {
 	if !body.StateStore.Reachable {
 		t.Errorf("body.StateStore.Reachable = false, want true")
 	}
+	if !body.SecretProvider.Reachable {
+		t.Errorf("body.SecretProvider.Reachable = false, want true")
+	}
 }
 
 func TestHandleStatus_ConfigProviderUnreachableReturns503(t *testing.T) {
@@ -99,7 +123,7 @@ func TestHandleStatus_ConfigProviderUnreachableReturns503(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/status", nil)
 	rec := httptest.NewRecorder()
 
-	Handler(status, fakeStateStoreChecker{}).ServeHTTP(rec, req)
+	Handler(status, fakeStateStoreChecker{}, &fakeSecretProviderChecker{}).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
@@ -121,7 +145,7 @@ func TestHandleStatus_StateStoreUnreachableReturns503(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/status", nil)
 	rec := httptest.NewRecorder()
 
-	Handler(status, fakeStateStoreChecker{err: errors.New("connection refused")}).ServeHTTP(rec, req)
+	Handler(status, fakeStateStoreChecker{err: errors.New("connection refused")}, &fakeSecretProviderChecker{}).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
@@ -160,7 +184,7 @@ func TestHandleStatus_HungStateStorePingTimesOutPromptly(t *testing.T) {
 	rec := httptest.NewRecorder()
 
 	start := time.Now()
-	Handler(status, fakeStateStoreChecker{block: 500 * time.Millisecond}).ServeHTTP(rec, req)
+	Handler(status, fakeStateStoreChecker{block: 500 * time.Millisecond}, &fakeSecretProviderChecker{}).ServeHTTP(rec, req)
 	elapsed := time.Since(start)
 
 	if elapsed > 300*time.Millisecond {
@@ -184,7 +208,7 @@ func TestHandleStatus_NoPollYetReturns503(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/status", nil)
 	rec := httptest.NewRecorder()
 
-	Handler(NewStatus(), fakeStateStoreChecker{}).ServeHTTP(rec, req)
+	Handler(NewStatus(), fakeStateStoreChecker{}, &fakeSecretProviderChecker{}).ServeHTTP(rec, req)
 
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Errorf("status = %d, want %d", rec.Code, http.StatusServiceUnavailable)
@@ -195,9 +219,61 @@ func TestHandleStatus_ContentTypeIsJSON(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/status", nil)
 	rec := httptest.NewRecorder()
 
-	Handler(NewStatus(), fakeStateStoreChecker{}).ServeHTTP(rec, req)
+	Handler(NewStatus(), fakeStateStoreChecker{}, &fakeSecretProviderChecker{}).ServeHTTP(rec, req)
 
 	if got := rec.Header().Get("Content-Type"); got != "application/json" {
 		t.Errorf("Content-Type = %q, want %q", got, "application/json")
+	}
+}
+
+func TestHandleStatus_SecretProviderUnreachableReturns503(t *testing.T) {
+	status := NewStatus()
+	status.RecordConfigProviderPoll(true, "abc123")
+	status.RecordSecretProviderPoll(true)
+
+	handler := Handler(status, &fakeStateStoreChecker{}, &fakeSecretProviderChecker{err: errors.New("auth failed")})
+
+	req := httptest.NewRequest(http.MethodGet, "/status", nil)
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("status code = %d, want %d", rec.Code, http.StatusServiceUnavailable)
+	}
+
+	var body statusResponse
+	if err := json.NewDecoder(rec.Body).Decode(&body); err != nil {
+		t.Fatalf("decoding response body: %v", err)
+	}
+	if body.Status != "degraded" {
+		t.Errorf("status field = %q, want %q", body.Status, "degraded")
+	}
+	if body.SecretProvider.Reachable {
+		t.Error("secret_provider.reachable = true, want false")
+	}
+}
+
+func TestHandleStatus_HungSecretProviderPingTimesOutPromptly(t *testing.T) {
+	original := pingTimeout
+	pingTimeout = 100 * time.Millisecond
+	defer func() { pingTimeout = original }()
+
+	status := NewStatus()
+	status.RecordConfigProviderPoll(true, "abc123")
+
+	handler := Handler(status, &fakeStateStoreChecker{}, &fakeSecretProviderChecker{block: 10 * time.Second})
+
+	req := httptest.NewRequest(http.MethodGet, "/status", nil)
+	rec := httptest.NewRecorder()
+
+	start := time.Now()
+	handler.ServeHTTP(rec, req)
+	elapsed := time.Since(start)
+
+	if elapsed > 2*time.Second {
+		t.Errorf("handleStatus took %s with a hung secret provider ping, want it bounded by pingTimeout", elapsed)
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Errorf("status code = %d, want %d", rec.Code, http.StatusServiceUnavailable)
 	}
 }
