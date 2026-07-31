@@ -14,6 +14,7 @@ import (
 
 	"github.com/outoforbitdev/homestead/internal/agent"
 	agentconfig "github.com/outoforbitdev/homestead/internal/config"
+	"github.com/outoforbitdev/homestead/internal/health"
 	"github.com/outoforbitdev/homestead/internal/providers"
 	configprovider "github.com/outoforbitdev/homestead/internal/providers/config"
 	"github.com/outoforbitdev/homestead/internal/providers/config/git"
@@ -50,13 +51,21 @@ func main() {
 		log.Fatalf("homestead: %v", err)
 	}
 
+	status := health.NewStatus()
+	healthServer, err := health.NewServer(cfg.Health.BindAddress, cfg.Health.Port, status)
+	if err != nil {
+		log.Fatalf("homestead: %v", err)
+	}
+	healthErrCh := make(chan error, 1)
+	healthServer.Start(healthErrCh)
+
 	log.Printf("homestead: agent starting (log_level=%s, config_provider=%s, secret_provider=%s, state_store=%s)",
 		cfg.LogLevel, cfg.ConfigProvider.Type, cfg.SecretProvider.Type, cfg.StateStore.Type)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	lastHash := pollManifest(ctx, configProvider, "")
+	lastHash := pollManifest(ctx, configProvider, status, "")
 
 	log.Println("homestead: agent running")
 
@@ -68,23 +77,32 @@ pollLoop:
 		select {
 		case <-ctx.Done():
 			break pollLoop
+		case err := <-healthErrCh:
+			log.Fatalf("homestead: health server error: %v", err)
 		case <-ticker.C:
-			lastHash = pollManifest(ctx, configProvider, lastHash)
+			lastHash = pollManifest(ctx, configProvider, status, lastHash)
 		}
+	}
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := healthServer.Shutdown(shutdownCtx); err != nil {
+		log.Printf("homestead: health server shutdown error: %v", err)
 	}
 
 	log.Println("homestead: shutdown signal received, exiting")
 }
 
-// pollManifest calls Fetch once, logs the outcome, and returns the hash to
-// use as lastHash on the next call. A *git.DependencyError is fatal
-// (technical-design.md Section 6.3). A *git.GitOperationError is a
-// transient git failure (network blip, deleted branch) and is logged as
-// such, distinct from a manifest parse or validation failure, which is a
-// content problem. Either non-fatal error leaves lastHash unchanged so the
-// agent keeps operating on the last valid manifest (Milestone 2 acceptance
-// criteria).
-func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvider, lastHash string) string {
+// pollManifest calls Fetch once, records the outcome in status, logs the
+// outcome, and returns the hash to use as lastHash on the next call. A
+// *git.DependencyError is fatal (technical-design.md Section 6.3). A
+// *git.GitOperationError marks the config provider unreachable in status
+// but is otherwise recoverable. Any other error is a manifest parse or
+// validation failure, which leaves the config provider marked reachable
+// (the remote itself was fine) and is logged as a recoverable event,
+// leaving lastHash unchanged so the agent keeps operating on the last
+// valid manifest.
+func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvider, status *health.Status, lastHash string) string {
 	m, hash, err := configProvider.Fetch(ctx, lastHash)
 	if err != nil {
 		var depErr *git.DependencyError
@@ -93,16 +111,20 @@ func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvi
 		}
 		var gitOpErr *git.GitOperationError
 		if errors.As(err, &gitOpErr) {
+			status.RecordConfigProviderPoll(false, lastHash)
 			log.Printf("homestead: config_fetch_failed: %v", err)
 			return lastHash
 		}
+		status.RecordConfigProviderPoll(true, lastHash)
 		log.Printf("homestead: manifest_validation_failed: %v", err)
 		return lastHash
 	}
 	if m == nil {
+		status.RecordConfigProviderPoll(true, lastHash)
 		log.Println("homestead: manifest unchanged")
 		return lastHash
 	}
+	status.RecordConfigProviderPoll(true, hash)
 	log.Printf("homestead: manifest changed: %s, %d stacks, %d clusters", hash, len(m.Stacks), len(m.DatabaseClusters))
 	return hash
 }
