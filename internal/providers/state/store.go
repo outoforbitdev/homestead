@@ -12,8 +12,10 @@ type StateStore interface {
 	// outcome, for a deployment previously created by RecordDeployment.
 	UpdateDeployment(ctx context.Context, id string, status DeploymentStatus, outcome *DeploymentOutcome) error
 
-	// RecordEvent appends a pipeline event to the deployment identified by
-	// deploymentID.
+	// RecordEvent records a pipeline event, optionally associated with a
+	// deployment. Pass an empty string for deploymentID to record an event
+	// with no associated deployment (for example, a manifest-level
+	// validation failure detected before any deployment sequence begins).
 	RecordEvent(ctx context.Context, deploymentID string, event PipelineEvent) error
 
 	// RecordBackup records the outcome of a backup job.

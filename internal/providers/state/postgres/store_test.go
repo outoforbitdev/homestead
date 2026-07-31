@@ -118,3 +118,147 @@ func TestStore_UpdateDeployment_NilOutcomeLeavesRetryCountAndCompletedAtUnchange
 		t.Errorf("completed_at = %v, want nil (unchanged)", completedAt)
 	}
 }
+
+func TestStore_RecordEvent_WithDeployment(t *testing.T) {
+	store, pool := newTestStore(t)
+	defer pool.Close()
+	ctx := context.Background()
+	stack := uniqueName(t)
+
+	deploymentID, err := store.RecordDeployment(ctx, state.Deployment{
+		StackName:    stack,
+		ServiceName:  "api",
+		ManifestHash: "abc123",
+		Image:        "nginx:latest",
+		Status:       state.DeploymentStatusPending,
+	})
+	if err != nil {
+		t.Fatalf("RecordDeployment() returned unexpected error: %v", err)
+	}
+
+	event := state.PipelineEvent{
+		EventType:  "fetching_secrets",
+		Message:    "fetching secrets",
+		Metadata:   map[string]interface{}{"count": float64(3)},
+		OccurredAt: time.Now().UTC(),
+	}
+	if err := store.RecordEvent(ctx, deploymentID, event); err != nil {
+		t.Fatalf("RecordEvent() returned unexpected error: %v", err)
+	}
+
+	var eventType, message string
+	var storedDeploymentID *string
+	err = pool.QueryRow(ctx, `SELECT event_type, message, deployment_id::text FROM pipeline_events WHERE deployment_id = $1`, deploymentID).
+		Scan(&eventType, &message, &storedDeploymentID)
+	if err != nil {
+		t.Fatalf("querying recorded event: %v", err)
+	}
+	if eventType != "fetching_secrets" {
+		t.Errorf("event_type = %q, want %q", eventType, "fetching_secrets")
+	}
+	if storedDeploymentID == nil || *storedDeploymentID != deploymentID {
+		t.Errorf("deployment_id = %v, want %q", storedDeploymentID, deploymentID)
+	}
+}
+
+func TestStore_RecordEvent_WithoutDeployment(t *testing.T) {
+	store, pool := newTestStore(t)
+	defer pool.Close()
+	ctx := context.Background()
+
+	event := state.PipelineEvent{
+		EventType:  "manifest_validation_failed",
+		Message:    "stacks[myapp]: compose file not found",
+		OccurredAt: time.Now().UTC(),
+	}
+	if err := store.RecordEvent(ctx, "", event); err != nil {
+		t.Fatalf("RecordEvent() with no deployment returned unexpected error: %v", err)
+	}
+
+	var count int
+	err := pool.QueryRow(ctx,
+		`SELECT count(*) FROM pipeline_events WHERE event_type = 'manifest_validation_failed' AND deployment_id IS NULL AND message = $1`,
+		event.Message,
+	).Scan(&count)
+	if err != nil {
+		t.Fatalf("querying recorded event: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("found %d matching rows, want 1", count)
+	}
+}
+
+func TestStore_RecordBackup(t *testing.T) {
+	store, pool := newTestStore(t)
+	defer pool.Close()
+	ctx := context.Background()
+	cluster := uniqueName(t)
+
+	sizeBytes := int64(1024)
+	err := store.RecordBackup(ctx, state.BackupRecord{
+		ClusterName: cluster,
+		BackupType:  state.BackupTypeScheduled,
+		Status:      state.BackupStatusSucceeded,
+		Destination: "/mnt/backup/" + cluster,
+		SizeBytes:   &sizeBytes,
+	})
+	if err != nil {
+		t.Fatalf("RecordBackup() returned unexpected error: %v", err)
+	}
+
+	var status string
+	var storedSize *int64
+	err = pool.QueryRow(ctx, `SELECT status, size_bytes FROM backup_records WHERE cluster_name = $1`, cluster).Scan(&status, &storedSize)
+	if err != nil {
+		t.Fatalf("querying recorded backup: %v", err)
+	}
+	if status != string(state.BackupStatusSucceeded) {
+		t.Errorf("status = %q, want %q", status, state.BackupStatusSucceeded)
+	}
+	if storedSize == nil || *storedSize != 1024 {
+		t.Errorf("size_bytes = %v, want 1024", storedSize)
+	}
+}
+
+func TestStore_UpdateServiceState_InsertsThenUpserts(t *testing.T) {
+	store, pool := newTestStore(t)
+	defer pool.Close()
+	ctx := context.Background()
+	stack := uniqueName(t)
+
+	if err := store.UpdateServiceState(ctx, state.ServiceState{
+		StackName:    stack,
+		ServiceName:  "api",
+		CurrentImage: "nginx:1.0",
+		Status:       state.ServiceStateStatusRunning,
+	}); err != nil {
+		t.Fatalf("first UpdateServiceState() returned unexpected error: %v", err)
+	}
+
+	if err := store.UpdateServiceState(ctx, state.ServiceState{
+		StackName:    stack,
+		ServiceName:  "api",
+		CurrentImage: "nginx:2.0",
+		Status:       state.ServiceStateStatusRunning,
+	}); err != nil {
+		t.Fatalf("second UpdateServiceState() returned unexpected error: %v", err)
+	}
+
+	var count int
+	if err := pool.QueryRow(ctx, `SELECT count(*) FROM service_state WHERE stack_name = $1 AND service_name = 'api'`, stack).Scan(&count); err != nil {
+		t.Fatalf("counting service_state rows: %v", err)
+	}
+	if count != 1 {
+		t.Errorf("found %d rows for %s/api, want 1 (upsert, not duplicate insert)", count, stack)
+	}
+
+	var currentImage string
+	if err := pool.QueryRow(ctx, `SELECT current_image FROM service_state WHERE stack_name = $1 AND service_name = 'api'`, stack).Scan(&currentImage); err != nil {
+		t.Fatalf("querying service_state: %v", err)
+	}
+	if currentImage != "nginx:2.0" {
+		t.Errorf("current_image = %q, want %q (the second update)", currentImage, "nginx:2.0")
+	}
+}
+
+var _ state.StateStore = (*Store)(nil)
