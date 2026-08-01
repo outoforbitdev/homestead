@@ -86,6 +86,7 @@ type PostgresConfig struct{}
 type DeploymentConfig struct {
 	MaxRetries        int      `yaml:"max_retries"`
 	RetryBaseInterval Duration `yaml:"retry_base_interval"`
+	HealthTimeout     Duration `yaml:"health_timeout"`
 }
 
 // HealthConfig is the health section of agent.yml, controlling where the
@@ -131,6 +132,9 @@ func (c *AgentConfig) applyDefaults() {
 	}
 	if c.Deployment.RetryBaseInterval == 0 {
 		c.Deployment.RetryBaseInterval = Duration(30 * time.Second)
+	}
+	if c.Deployment.HealthTimeout == 0 {
+		c.Deployment.HealthTimeout = Duration(2 * time.Minute)
 	}
 	if c.Health.BindAddress == "" {
 		c.Health.BindAddress = "127.0.0.1"

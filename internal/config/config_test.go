@@ -74,6 +74,40 @@ func TestLoad_ValidConfig(t *testing.T) {
 	}
 }
 
+func TestLoad_DeploymentHealthTimeoutExplicitValuePreserved(t *testing.T) {
+	const withHealthTimeout = `
+config_provider:
+  type: git
+  git:
+    repo_url: git@github.com:outoforbitdev/config-applications.git
+    local_path: /var/lib/homestead/config
+    ssh_key_path: /etc/homestead/ssh/id_ed25519
+
+secret_provider:
+  type: infisical
+  infisical:
+    url: https://infisical.mylab.com
+
+state_store:
+  type: postgres
+
+deployment:
+  max_retries: 1
+  retry_base_interval: 1s
+  health_timeout: 5s
+`
+	path := writeTempConfig(t, withHealthTimeout)
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load() returned unexpected error: %v", err)
+	}
+
+	if time.Duration(cfg.Deployment.HealthTimeout) != 5*time.Second {
+		t.Errorf("Deployment.HealthTimeout = %v, want 5s (explicit value must not be overwritten by the default)", time.Duration(cfg.Deployment.HealthTimeout))
+	}
+}
+
 func TestLoad_DefaultsApplied(t *testing.T) {
 	const minimalConfig = `
 config_provider:
@@ -112,6 +146,9 @@ state_store:
 	}
 	if time.Duration(cfg.Deployment.RetryBaseInterval) != 30*time.Second {
 		t.Errorf("default Deployment.RetryBaseInterval = %v, want 30s", time.Duration(cfg.Deployment.RetryBaseInterval))
+	}
+	if time.Duration(cfg.Deployment.HealthTimeout) != 2*time.Minute {
+		t.Errorf("default Deployment.HealthTimeout = %v, want 2m", time.Duration(cfg.Deployment.HealthTimeout))
 	}
 	if cfg.Health.BindAddress != "127.0.0.1" {
 		t.Errorf("default Health.BindAddress = %q, want %q", cfg.Health.BindAddress, "127.0.0.1")

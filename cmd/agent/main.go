@@ -124,7 +124,7 @@ func main() {
 		SecretProvider:    secretProvider,
 		MaxRetries:        cfg.Deployment.MaxRetries,
 		RetryBaseInterval: time.Duration(cfg.Deployment.RetryBaseInterval),
-		HealthTimeout:     2 * time.Minute,
+		HealthTimeout:     time.Duration(cfg.Deployment.HealthTimeout),
 	}
 	dispatcher := agent.NewDispatcher(orchestrator, cfg.ConfigProvider.Git.LocalPath)
 
