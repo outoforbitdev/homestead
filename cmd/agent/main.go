@@ -9,7 +9,6 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
-	"strings"
 	"syscall"
 	"time"
 
@@ -17,6 +16,7 @@ import (
 
 	"github.com/outoforbitdev/homestead/internal/agent"
 	agentconfig "github.com/outoforbitdev/homestead/internal/config"
+	"github.com/outoforbitdev/homestead/internal/deployment"
 	"github.com/outoforbitdev/homestead/internal/docker"
 	"github.com/outoforbitdev/homestead/internal/health"
 	"github.com/outoforbitdev/homestead/internal/network"
@@ -119,6 +119,15 @@ func main() {
 		log.Fatalf("homestead: secret provider %T does not support health checks (missing Ping method)", secretProvider)
 	}
 
+	orchestrator := &deployment.Orchestrator{
+		StateStore:        stateStore,
+		SecretProvider:    secretProvider,
+		MaxRetries:        cfg.Deployment.MaxRetries,
+		RetryBaseInterval: time.Duration(cfg.Deployment.RetryBaseInterval),
+		HealthTimeout:     2 * time.Minute,
+	}
+	dispatcher := agent.NewDispatcher(orchestrator, cfg.ConfigProvider.Git.LocalPath)
+
 	networkCtx, networkCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	networkErr := network.EnsureNetwork(networkCtx, homesteadBackupNetwork)
 	networkCancel()
@@ -140,8 +149,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	lastHash, lastValidationFailure := pollManifest(ctx, configProvider, stateStore, status, "", "")
-	debugFetchSecretsIfConfigured(ctx, secretProvider)
+	lastHash, lastValidationFailure := pollManifest(ctx, configProvider, stateStore, status, dispatcher, "", "")
 
 	log.Println("homestead: agent running")
 
@@ -156,8 +164,7 @@ pollLoop:
 		case err := <-healthErrCh:
 			log.Fatalf("homestead: health server error: %v", err)
 		case <-ticker.C:
-			lastHash, lastValidationFailure = pollManifest(ctx, configProvider, stateStore, status, lastHash, lastValidationFailure)
-			debugFetchSecretsIfConfigured(ctx, secretProvider)
+			lastHash, lastValidationFailure = pollManifest(ctx, configProvider, stateStore, status, dispatcher, lastHash, lastValidationFailure)
 		}
 	}
 
@@ -188,7 +195,7 @@ pollLoop:
 // recorded again rather than being silently deduplicated against the old
 // occurrence. lastHash is left unchanged on any error so the agent keeps
 // operating on the last valid manifest.
-func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvider, stateStore state.StateStore, status *health.Status, lastHash, lastValidationFailure string) (string, string) {
+func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvider, stateStore state.StateStore, status *health.Status, dispatcher *agent.Dispatcher, lastHash, lastValidationFailure string) (string, string) {
 	m, hash, err := configProvider.Fetch(ctx, lastHash)
 	if err != nil {
 		var depErr *git.DependencyError
@@ -212,6 +219,7 @@ func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvi
 	}
 	status.RecordConfigProviderPoll(true, hash)
 	log.Printf("homestead: manifest changed: %s, %d stacks, %d clusters", hash, len(m.Stacks), len(m.DatabaseClusters))
+	dispatcher.DispatchChangedStacks(ctx, m, hash)
 	return hash, ""
 }
 
@@ -242,32 +250,4 @@ func recordManifestValidationFailure(ctx context.Context, stateStore state.State
 		return lastValidationFailure
 	}
 	return message
-}
-
-// debugFetchSecretsIfConfigured is a TEMPORARY debug hook satisfying
-// Milestone 5's acceptance criteria (a real fetch against a real Infisical
-// project, and proof that token refresh works past expiry) without adding
-// a permanent field to agent.yml's schema. Delete this function and its
-// call sites once Milestone 7's deployment pipeline calls GetSecrets for
-// real. Gated behind two ad hoc environment variables:
-// HOMESTEAD_DEBUG_SECRET_PROJECT (the project ref to fetch from) and
-// HOMESTEAD_DEBUG_SECRET_KEYS (a comma-separated list of keys to request).
-// Logs only counts and key names, never secret values.
-func debugFetchSecretsIfConfigured(ctx context.Context, secretProvider secret.SecretProvider) {
-	project := os.Getenv("HOMESTEAD_DEBUG_SECRET_PROJECT")
-	keysRaw := os.Getenv("HOMESTEAD_DEBUG_SECRET_KEYS")
-	if project == "" || keysRaw == "" {
-		return
-	}
-	keys := strings.Split(keysRaw, ",")
-	for i := range keys {
-		keys[i] = strings.TrimSpace(keys[i])
-	}
-
-	secrets, err := secretProvider.GetSecrets(ctx, project, keys)
-	if err != nil {
-		log.Printf("homestead: debug_secret_fetch_failed: project=%s: %v", project, err)
-		return
-	}
-	log.Printf("homestead: debug_secret_fetch: retrieved %d/%d secret(s) for project %s", len(secrets), len(keys), project)
 }
