@@ -175,6 +175,62 @@ func stacksYAMLSuffix(stackName string) string {
 `, stackName, stackName)
 }
 
+// TestE2E_SecretValuesNeverAppearInAgentLogOutput guards the real
+// deployment path (the first path that flows real secrets end to end)
+// against a secret value ever appearing in the agent's log output. The
+// Milestone 5 debug hook's equivalent assertion was removed in Task 6/7
+// along with the hook itself, and nothing replaced it for this path.
+func TestE2E_SecretValuesNeverAppearInAgentLogOutput(t *testing.T) {
+	skipUnlessSwarmActive(t)
+
+	secretsServer := newFakeInfisicalServer(t, map[string]string{
+		"API_KEY": "super-secret-deploy-value",
+	})
+
+	stackName := fmt.Sprintf("homestead-e2e-secretcheck-%d", time.Now().UnixNano())
+	remoteDir, _ := newGitFixture(t, map[string]string{
+		"manifest.yml": fmt.Sprintf(`version: "1"
+stacks:
+  - name: %s
+    compose: stacks/%s.yml
+    services:
+      web:
+        type: application
+        secret_project: e2e
+        secrets:
+          - API_KEY
+`, stackName, stackName),
+		"stacks/" + stackName + ".yml": nginxComposeYAML("1.25"),
+	})
+	t.Cleanup(func() { exec.Command("docker", "stack", "rm", stackName).Run() })
+
+	configPath := writeAgentConfig(t, agentConfigOptions{
+		repoURL:           remoteDir,
+		localPath:         t.TempDir(),
+		sshKeyPath:        newSSHKey(t),
+		pollInterval:      "1s",
+		healthPort:        freePort(t),
+		secretProviderURL: secretsServer.URL,
+	})
+
+	agent := startAgent(t, configPath, buildEnv(bootstrapEnv(sharedPostgresDSN)))
+	defer agent.stop(t, 5*time.Second)
+
+	line := agent.waitForLine(t, fmt.Sprintf("deployment succeeded for stack %s", stackName), 60*time.Second)
+	if strings.Contains(line, "super-secret-deploy-value") {
+		t.Fatal("agent log output contains the actual secret value, want metadata only")
+	}
+
+	// Confirm the secret value never appeared anywhere in the captured
+	// log history up to this point, not just in the one matched line.
+	agent.mu.Lock()
+	fullLog := strings.Join(agent.lines, "\n")
+	agent.mu.Unlock()
+	if strings.Contains(fullLog, "super-secret-deploy-value") {
+		t.Fatal("agent's captured log output contains the actual secret value somewhere, want it to never appear")
+	}
+}
+
 // writeAgentConfigWithRetrySettings rewrites configPath's file, appending
 // a deployment: block with a short retry_base_interval and health_timeout
 // so this test's failing-stack retry sequence (2 total attempts, since

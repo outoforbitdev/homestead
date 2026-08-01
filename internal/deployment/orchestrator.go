@@ -33,10 +33,13 @@ type Orchestrator struct {
 func (o *Orchestrator) DeployStack(ctx context.Context, manifestHash, stackName, composePath string, services map[string]manifest.Service, changedServices []string) error {
 	deploymentIDs := make(map[string]string, len(changedServices))
 	images := make(map[string]string, len(changedServices))
+	var recorded []string
 	for _, name := range changedServices {
 		image, err := serviceImage(composePath, name)
 		if err != nil {
-			return fmt.Errorf("stack %s: %w", stackName, err)
+			wrapped := fmt.Errorf("stack %s: %w", stackName, err)
+			o.markAllFailed(ctx, recorded, deploymentIDs, wrapped, 0)
+			return wrapped
 		}
 		images[name] = image
 
@@ -49,9 +52,12 @@ func (o *Orchestrator) DeployStack(ctx context.Context, manifestHash, stackName,
 			StartedAt:    time.Now().UTC(),
 		})
 		if err != nil {
-			return fmt.Errorf("stack %s: recording deployment for service %s: %w", stackName, name, err)
+			wrapped := fmt.Errorf("stack %s: recording deployment for service %s: %w", stackName, name, err)
+			o.markAllFailed(ctx, recorded, deploymentIDs, wrapped, 0)
+			return wrapped
 		}
 		deploymentIDs[name] = id
+		recorded = append(recorded, name)
 	}
 
 	var lastErr error
@@ -64,7 +70,14 @@ func (o *Orchestrator) DeployStack(ctx context.Context, manifestHash, stackName,
 			select {
 			case <-time.After(wait):
 			case <-ctx.Done():
+				o.markAllFailed(ctx, changedServices, deploymentIDs, ctx.Err(), attempt)
 				return ctx.Err()
+			}
+		}
+
+		for _, name := range changedServices {
+			if err := o.StateStore.UpdateDeployment(ctx, deploymentIDs[name], state.DeploymentStatusRunning, nil); err != nil {
+				o.recordEvent(ctx, deploymentIDs[name], "update_deployment_failed", err.Error())
 			}
 		}
 
@@ -98,24 +111,46 @@ func (o *Orchestrator) DeployStack(ctx context.Context, manifestHash, stackName,
 		}
 	}
 
+	o.markAllFailed(ctx, changedServices, deploymentIDs, lastErr, o.MaxRetries)
+	return lastErr
+}
+
+// markAllFailed marks every named service's deployment row as failed with
+// cause as the recorded error and retryCount as the outcome's
+// RetryCount. It is used both for the normal retries-exhausted path
+// (retryCount = o.MaxRetries, since that many retries were actually
+// attempted) and for early-exit paths — a serviceImage or
+// RecordDeployment error partway through the initial recording loop, or a
+// context cancellation during a backoff wait — that would otherwise leave
+// already-recorded rows stranded in "pending" forever. For those
+// early-exit paths, retryCount reflects however many retries had actually
+// completed before the abort (0 for the initial-recording-loop paths,
+// since no attempt has been made yet; the in-progress attempt number for
+// a ctx.Done() abort during a backoff wait), so the recorded RetryCount
+// always reflects the true number of attempts made rather than being
+// unconditionally zeroed or unconditionally set to o.MaxRetries.
+func (o *Orchestrator) markAllFailed(ctx context.Context, serviceNames []string, deploymentIDs map[string]string, cause error, retryCount int) {
 	completedAt := time.Now().UTC()
-	for _, name := range changedServices {
-		id := deploymentIDs[name]
+	for _, name := range serviceNames {
+		id, ok := deploymentIDs[name]
+		if !ok {
+			continue
+		}
 		if err := o.StateStore.UpdateDeployment(ctx, id, state.DeploymentStatusFailed, &state.DeploymentOutcome{
-			RetryCount:  o.MaxRetries,
+			RetryCount:  retryCount,
 			CompletedAt: completedAt,
-			Error:       lastErr.Error(),
+			Error:       cause.Error(),
 		}); err != nil {
 			o.recordEvent(ctx, id, "update_deployment_failed", err.Error())
 		}
 	}
-	return lastErr
 }
 
 // attemptDeploy runs one attempt of steps 3-5 of the deployment sequence:
 // GetSecrets, StackDeploy, WaitForHealthy (limited to changedServices).
 func (o *Orchestrator) attemptDeploy(ctx context.Context, stackName, composePath string, services map[string]manifest.Service, changedServices []string, deploymentIDs map[string]string) error {
-	env := os.Environ()
+	env := deploySubprocessEnv()
+	resolved := make(map[string]string)
 	for name, svc := range services {
 		if len(svc.Secrets) == 0 {
 			continue
@@ -125,8 +160,14 @@ func (o *Orchestrator) attemptDeploy(ctx context.Context, stackName, composePath
 			return fmt.Errorf("service %s: fetching secrets: %w", name, err)
 		}
 		for k, v := range secrets {
-			env = append(env, k+"="+v)
+			if existing, ok := resolved[k]; ok && existing != v {
+				return fmt.Errorf("service %s: secret key %q was already resolved to a different value by another service in stack %s; services sharing one docker stack deploy invocation cannot declare the same secret key with different values", name, k, stackName)
+			}
+			resolved[k] = v
 		}
+	}
+	for k, v := range resolved {
+		env = append(env, k+"="+v)
 	}
 
 	for _, name := range changedServices {
@@ -144,6 +185,30 @@ func (o *Orchestrator) attemptDeploy(ctx context.Context, stackName, composePath
 		return err
 	}
 	return nil
+}
+
+// deploySubprocessEnv returns the base environment for the docker stack
+// deploy subprocess: only what Docker itself needs to run (PATH, HOME,
+// and any explicit Docker/proxy configuration), never the agent's own
+// bootstrap credentials (INFISICAL_CLIENT_ID/SECRET, POSTGRES_DSN).
+// Building this as an explicit allowlist rather than forwarding
+// os.Environ() wholesale prevents a compose file's ${VAR} interpolation
+// from ever reaching a credential the deployed container has no business
+// seeing (technical-design.md Section 15.4).
+func deploySubprocessEnv() []string {
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + os.Getenv("HOME"),
+	}
+	for _, key := range []string{
+		"DOCKER_HOST", "DOCKER_CONFIG", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY",
+		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy",
+	} {
+		if v := os.Getenv(key); v != "" {
+			env = append(env, key+"="+v)
+		}
+	}
+	return env
 }
 
 // recordEvent records a pipeline event, logging (not failing the

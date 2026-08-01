@@ -53,9 +53,10 @@ var errAlwaysFail = errors.New("always fails")
 // bypassing NewDispatcher's real Orchestrator wiring.
 func NewDispatcherForTest(repoRoot string, fn deployFunc) *Dispatcher {
 	return &Dispatcher{
-		RepoRoot:   repoRoot,
-		deployFunc: fn,
-		snapshots:  make(map[string]deployment.StackSnapshot),
+		RepoRoot:    repoRoot,
+		deployFunc:  fn,
+		snapshots:   make(map[string]deployment.StackSnapshot),
+		lastAttempt: make(map[string]attemptRecord),
 	}
 }
 
@@ -177,5 +178,41 @@ func TestDispatcher_CommitsSnapshotOnlyAfterSuccess(t *testing.T) {
 	d.DispatchChangedStacksSync(context.Background(), m, "hash1") // second attempt succeeded and must have committed the snapshot: no further call
 	if atomic.LoadInt32(&calls) != 2 {
 		t.Errorf("deployFunc called %d times after third dispatch, want 2 (a successful attempt must commit the snapshot, so the stack is no longer flagged as changed)", calls)
+	}
+}
+
+func TestDispatcher_RetriesFailedStackAfterCooldownButNotBeforeIt(t *testing.T) {
+	repoRoot := t.TempDir()
+	writeDispatchTestCompose(t, repoRoot, "stacks/myapp.yml", "services:\n  web:\n    image: nginx:latest\n")
+
+	var calls int32
+	deployFn := func(ctx context.Context, manifestHash, stackName, composePath string, services map[string]manifest.Service, changed []string) error {
+		atomic.AddInt32(&calls, 1)
+		return errAlwaysFail
+	}
+
+	m := &manifest.Manifest{
+		Stacks: []manifest.Stack{
+			{Name: "myapp", Compose: "stacks/myapp.yml", Services: map[string]manifest.Service{"web": {}}},
+		},
+	}
+
+	d := NewDispatcherForTest(repoRoot, deployFn)
+	d.FailureCooldown = 200 * time.Millisecond
+
+	d.DispatchChangedStacksSync(context.Background(), m, "hash1")
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Fatalf("calls = %d after first attempt, want 1", got)
+	}
+
+	d.DispatchChangedStacksSync(context.Background(), m, "hash1") // immediately again: still cooling down
+	if got := atomic.LoadInt32(&calls); got != 1 {
+		t.Errorf("calls = %d immediately after a failed attempt, want 1 (still cooling down, must not retry yet)", got)
+	}
+
+	time.Sleep(250 * time.Millisecond)
+	d.DispatchChangedStacksSync(context.Background(), m, "hash1") // cooldown elapsed: must retry
+	if got := atomic.LoadInt32(&calls); got != 2 {
+		t.Errorf("calls = %d after cooldown elapsed, want 2 (a persistently failing stack must keep being retried, just not on every single poll)", got)
 	}
 }
