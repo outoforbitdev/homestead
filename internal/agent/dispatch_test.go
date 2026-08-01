@@ -106,10 +106,23 @@ func TestDispatcher_DeploysDifferentStacksConcurrently(t *testing.T) {
 	writeDispatchTestCompose(t, repoRoot, "stacks/a.yml", "services:\n  web:\n    image: nginx:latest\n")
 	writeDispatchTestCompose(t, repoRoot, "stacks/b.yml", "services:\n  web:\n    image: nginx:latest\n")
 
-	var wg sync.WaitGroup
-	wg.Add(2)
+	// startWg acts as a rendezvous barrier: each deployFunc call signals it
+	// has started, then blocks until BOTH have started. This is stronger
+	// than just recording "was called at some point" (e.g. a
+	// wg.Done()-and-return implementation would also pass under an
+	// accidentally-serial dispatcher, since the 5s timeout is generous
+	// enough to hide sequential calls). If dispatch were serial, the first
+	// deployFunc call would block forever on startWg.Wait() waiting for a
+	// second call that never starts until the first returns, so the test
+	// would time out and fail.
+	var startWg sync.WaitGroup
+	startWg.Add(2)
+	var doneWg sync.WaitGroup
+	doneWg.Add(2)
 	deployFunc := func(ctx context.Context, manifestHash, stackName, composePath string, services map[string]manifest.Service, changed []string) error {
-		wg.Done()
+		startWg.Done()
+		startWg.Wait() // blocks until both stacks' deployFunc are in flight simultaneously
+		doneWg.Done()
 		return nil
 	}
 
@@ -124,11 +137,11 @@ func TestDispatcher_DeploysDifferentStacksConcurrently(t *testing.T) {
 	d.DispatchChangedStacks(context.Background(), m, "hash1")
 
 	done := make(chan struct{})
-	go func() { wg.Wait(); close(done) }()
+	go func() { doneWg.Wait(); close(done) }()
 	select {
 	case <-done:
 	case <-time.After(5 * time.Second):
-		t.Fatal("both stacks' deployFunc were not called within 5s, want both to run concurrently")
+		t.Fatal("both stacks' deployFunc were not running concurrently within 5s (each blocks on a shared start barrier until both are in flight)")
 	}
 }
 
@@ -159,5 +172,10 @@ func TestDispatcher_CommitsSnapshotOnlyAfterSuccess(t *testing.T) {
 	d.DispatchChangedStacksSync(context.Background(), m, "hash1") // still unchanged on disk, still not committed: must retry
 	if atomic.LoadInt32(&calls) != 2 {
 		t.Errorf("deployFunc called %d times after second dispatch, want 2 (a failed attempt must not commit the snapshot, so the stack keeps being flagged as changed)", calls)
+	}
+
+	d.DispatchChangedStacksSync(context.Background(), m, "hash1") // second attempt succeeded and must have committed the snapshot: no further call
+	if atomic.LoadInt32(&calls) != 2 {
+		t.Errorf("deployFunc called %d times after third dispatch, want 2 (a successful attempt must commit the snapshot, so the stack is no longer flagged as changed)", calls)
 	}
 }
