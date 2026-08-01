@@ -59,6 +59,7 @@ func TestE2E_StatusDegradesWhenPostgresBecomesUnreachable(t *testing.T) {
 
 	agent := startAgent(t, configPath, buildEnv(bootstrapEnv(pg.dsn)))
 	defer agent.stop(t, 5*time.Second)
+	cleanupDeployedStack(t, "myapp")
 
 	agent.waitForLine(t, "manifest changed:", 10*time.Second)
 	waitForStatusCondition(t, healthPort, 5*time.Second, func(s statusResponse) bool {
@@ -109,6 +110,7 @@ func TestE2E_ManifestValidationFailureIsRecordedAndDeduplicated(t *testing.T) {
 
 	agent := startAgent(t, configPath, buildEnv(bootstrapEnv(sharedPostgresDSN)))
 	defer agent.stop(t, 5*time.Second)
+	cleanupDeployedStack(t, "myapp")
 
 	agent.waitForLine(t, "manifest changed:", 10*time.Second)
 

@@ -25,6 +25,7 @@ func TestE2E_GracefulShutdownOnSIGTERM(t *testing.T) {
 	})
 
 	agent := startAgent(t, configPath, buildEnv(bootstrapEnv(sharedPostgresDSN)))
+	cleanupDeployedStack(t, "myapp")
 	agent.waitForLine(t, "agent running", 10*time.Second)
 
 	exitCode := agent.stop(t, 5*time.Second)

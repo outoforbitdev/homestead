@@ -253,6 +253,15 @@ func freePort(t *testing.T) int {
 	return l.Addr().(*net.TCPAddr).Port
 }
 
+// cleanupDeployedStack registers cleanup to remove a Docker stack the
+// agent may have deployed for real during the test (Milestone 7 onward,
+// the polling loop actually calls "docker stack deploy" for any manifest
+// containing stacks:, not just logs the change).
+func cleanupDeployedStack(t *testing.T, stackName string) {
+	t.Helper()
+	t.Cleanup(func() { exec.Command("docker", "stack", "rm", stackName).Run() })
+}
+
 // validManifestYAML returns a minimal, valid manifest.yml declaring one
 // application stack with no database dependency, matching
 // technical-design.md Section 9.3's no-database example shape.

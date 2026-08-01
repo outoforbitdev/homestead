@@ -29,6 +29,7 @@ func TestE2E_DetectsManifestChangeAndPolls(t *testing.T) {
 
 	agent := startAgent(t, configPath, buildEnv(bootstrapEnv(sharedPostgresDSN)))
 	defer agent.stop(t, 5*time.Second)
+	cleanupDeployedStack(t, "myapp")
 
 	agent.waitForLine(t, "manifest changed: "+headSHA, 10*time.Second)
 	agent.waitForLine(t, "manifest unchanged", 10*time.Second)
@@ -62,6 +63,7 @@ func TestE2E_StatusDegradesWhenGitRemoteUnreachable(t *testing.T) {
 
 	agent := startAgent(t, configPath, buildEnv(bootstrapEnv(sharedPostgresDSN)))
 	defer agent.stop(t, 5*time.Second)
+	cleanupDeployedStack(t, "myapp")
 
 	agent.waitForLine(t, "manifest changed:", 10*time.Second)
 	waitForStatusCondition(t, healthPort, 5*time.Second, func(s statusResponse) bool {

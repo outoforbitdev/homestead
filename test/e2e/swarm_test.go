@@ -52,6 +52,7 @@ func TestE2E_AgentCreatesHomesteadBackupNetworkOnStartup(t *testing.T) {
 
 	agent := startAgent(t, configPath, buildEnv(bootstrapEnv(sharedPostgresDSN)))
 	defer agent.stop(t, 5*time.Second)
+	cleanupDeployedStack(t, "myapp")
 
 	agent.waitForLine(t, "agent running", 10*time.Second)
 

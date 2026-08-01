@@ -30,6 +30,7 @@ func TestE2E_StatusDegradesWhenSecretProviderUnreachable(t *testing.T) {
 
 	agent := startAgent(t, configPath, buildEnv(bootstrapEnv(sharedPostgresDSN)))
 	defer agent.stop(t, 5*time.Second)
+	cleanupDeployedStack(t, "myapp")
 
 	agent.waitForLine(t, "manifest changed:", 10*time.Second)
 
