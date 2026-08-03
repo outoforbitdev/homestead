@@ -88,7 +88,7 @@ func TestRunAdminSQL_ExecutesQueryAndReturnsOutput(t *testing.T) {
 		t.Fatalf("FindClusterContainerID() returned unexpected error: %v", err)
 	}
 
-	output, err := RunAdminSQL(context.Background(), id, password, "SELECT 1;")
+	output, err := RunAdminSQL(context.Background(), id, password, "postgres", "SELECT 1;")
 	if err != nil {
 		t.Fatalf("RunAdminSQL() returned unexpected error: %v", err)
 	}
@@ -109,8 +109,26 @@ func TestRunAdminSQL_InvalidSQLReturnsError(t *testing.T) {
 		t.Fatalf("FindClusterContainerID() returned unexpected error: %v", err)
 	}
 
-	_, err = RunAdminSQL(context.Background(), id, password, "THIS IS NOT VALID SQL;")
+	_, err = RunAdminSQL(context.Background(), id, password, "postgres", "THIS IS NOT VALID SQL;")
 	if err == nil {
 		t.Fatal("RunAdminSQL() returned nil error for invalid SQL, want an error (ON_ERROR_STOP=1 should make psql fail loudly)")
+	}
+}
+
+func TestRunAdminSQL_WrongPasswordFailsAuthentication(t *testing.T) {
+	skipUnlessSwarmActive(t)
+
+	clusterName := fmt.Sprintf("hs-db-test-%d", time.Now().UnixNano())
+	correctPassword := "correctpassword123"
+	deployTestCluster(t, clusterName, correctPassword)
+
+	id, err := FindClusterContainerID(context.Background(), clusterName)
+	if err != nil {
+		t.Fatalf("FindClusterContainerID() returned unexpected error: %v", err)
+	}
+
+	_, err = RunAdminSQL(context.Background(), id, "definitelywrongpassword", "postgres", "SELECT 1;")
+	if err == nil {
+		t.Fatal("RunAdminSQL() with a wrong admin password returned nil error, want an authentication error (PGPASSWORD must actually reach the container's psql process)")
 	}
 }

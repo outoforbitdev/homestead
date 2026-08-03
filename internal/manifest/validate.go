@@ -23,6 +23,9 @@ func Validate(m *Manifest) error {
 		if err := validateUniqueDatabaseNames(cluster); err != nil {
 			return err
 		}
+		if err := validateClusterNameLength(cluster.Name); err != nil {
+			return err
+		}
 		for _, db := range cluster.Databases {
 			if err := validateDatabaseAccess(cluster.Name, db); err != nil {
 				return err
@@ -94,6 +97,24 @@ func validateDatabaseAccess(clusterName string, db Database) error {
 	}
 	if ownerGrantCount != 1 {
 		return fmt.Errorf("database_clusters[%s].databases[%s]: owner access entry must have exactly one grant, found %d", clusterName, db.Name, ownerGrantCount)
+	}
+	return nil
+}
+
+// validateClusterNameLength rejects a cluster name too long for the
+// agent's provisioning to succeed. The agent deploys each cluster as a
+// single-service Swarm stack where the stack name and its one service
+// name are both the cluster's own name (internal/database/template.go's
+// convention), so Docker's Swarm-qualified "<stack>_<service>" name
+// doubles the cluster name plus one separator character. Docker rejects
+// any such qualified name over 63 characters, so the cluster name itself
+// must stay at or under 31 characters for deployment to succeed;
+// catching this here gives a clear parse-time error instead of an opaque
+// Docker daemon failure at deploy time.
+func validateClusterNameLength(clusterName string) error {
+	const maxClusterNameLength = 31
+	if len(clusterName) > maxClusterNameLength {
+		return fmt.Errorf("database_clusters: cluster name %q is %d characters, exceeding the maximum of %d (the agent's Swarm-qualified name for this cluster's container doubles the name, and Docker rejects names over 63 characters total)", clusterName, len(clusterName), maxClusterNameLength)
 	}
 	return nil
 }

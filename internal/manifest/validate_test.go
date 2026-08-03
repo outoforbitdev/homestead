@@ -1,6 +1,9 @@
 package manifest
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func validDatabaseCluster() DatabaseCluster {
 	return DatabaseCluster{
@@ -133,6 +136,44 @@ func TestValidate_EmptyBackupScheduleSkipped(t *testing.T) {
 	m := &Manifest{DatabaseClusters: []DatabaseCluster{c}}
 	if err := Validate(m); err != nil {
 		t.Fatalf("Validate() returned unexpected error for an unconfigured backup: %v", err)
+	}
+}
+
+func TestValidate_ClusterNameTooLongReturnsError(t *testing.T) {
+	m := &Manifest{
+		DatabaseClusters: []DatabaseCluster{
+			{
+				Name:    "this-cluster-name-is-definitely-too-long-for-swarm",
+				Engine:  "postgres",
+				Version: "16",
+				Databases: []Database{
+					{Name: "myapp", Access: []AccessTier{{Tier: AccessTierOwner, Grants: []string{"myapp/api"}}}},
+				},
+			},
+		},
+	}
+	err := Validate(m)
+	if err == nil {
+		t.Fatal("Validate() returned nil error for a cluster name over 31 characters, want an error")
+	}
+}
+
+func TestValidate_ClusterNameAtLimitIsAccepted(t *testing.T) {
+	name := strings.Repeat("a", 31) // exactly at the limit
+	m := &Manifest{
+		DatabaseClusters: []DatabaseCluster{
+			{
+				Name:    name,
+				Engine:  "postgres",
+				Version: "16",
+				Databases: []Database{
+					{Name: "myapp", Access: []AccessTier{{Tier: AccessTierOwner, Grants: []string{"myapp/api"}}}},
+				},
+			},
+		},
+	}
+	if err := Validate(m); err != nil {
+		t.Errorf("Validate() returned unexpected error for a 31-character cluster name (exactly at the limit): %v", err)
 	}
 }
 

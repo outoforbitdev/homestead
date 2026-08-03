@@ -2,7 +2,9 @@ package database
 
 import (
 	"context"
+	"fmt"
 	"os/exec"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -185,7 +187,7 @@ func TestClusterOrchestrator_ProvisionCluster_CreatesDatabaseAndRoles(t *testing
 	if err != nil {
 		t.Fatalf("FindClusterContainerID() returned unexpected error: %v", err)
 	}
-	output, err := RunAdminSQL(context.Background(), containerID, adminPassword, DatabaseExistsSQL("myapp"))
+	output, err := RunAdminSQL(context.Background(), containerID, adminPassword, "postgres", DatabaseExistsSQL("myapp"))
 	if err != nil {
 		t.Fatalf("RunAdminSQL() returned unexpected error: %v", err)
 	}
@@ -249,5 +251,89 @@ func TestClusterOrchestrator_ProvisionCluster_RedeployDoesNotRegenerateCredentia
 
 	if firstPassword != secondPassword {
 		t.Error("redeploying an unchanged cluster regenerated the owner's credential, want it unchanged")
+	}
+}
+
+// TestClusterOrchestrator_ProvisionCluster_GranteeHasEffectivePrivilegesOnTargetDatabase
+// asserts effective privileges (has_table_privilege on a table created in
+// the actual target database), not just role/database existence in
+// pg_roles/pg_database. The prior tests in this file could not have
+// caught Finding C1 (grantee SQL landing in the wrong database) because
+// they only checked existence, which silently succeeds even when
+// GRANT/ALTER DEFAULT PRIVILEGES statements ran against the wrong
+// database's public schema.
+func TestClusterOrchestrator_ProvisionCluster_GranteeHasEffectivePrivilegesOnTargetDatabase(t *testing.T) {
+	skipUnlessSwarmActive(t)
+
+	clusterName := "homestead-db-priv-test"
+	exec.Command("docker", "network", "rm", ClusterNetworkName(clusterName)).Run()
+	exec.Command("docker", "stack", "rm", clusterName).Run()
+	t.Cleanup(func() {
+		exec.Command("docker", "stack", "rm", clusterName).Run()
+		exec.Command("docker", "network", "rm", ClusterNetworkName(clusterName)).Run()
+		removeClusterVolume(clusterName)
+	})
+
+	fakeStore := newFakeClusterStateStore()
+	fakeSecrets := newFakeClusterSecretProvider()
+	o := &ClusterOrchestrator{
+		StateStore:        fakeStore,
+		SecretProvider:    fakeSecrets,
+		MaxRetries:        1,
+		RetryBaseInterval: time.Second,
+		HealthTimeout:     90 * time.Second,
+	}
+
+	cluster := manifest.DatabaseCluster{
+		Name:    clusterName,
+		Engine:  "postgres",
+		Version: "16",
+		Databases: []manifest.Database{
+			{
+				Name: "myapp",
+				Access: []manifest.AccessTier{
+					{Tier: manifest.AccessTierOwner, Grants: []string{"myapp/api"}},
+					{Tier: manifest.AccessTierReadOnly, Grants: []string{"analytics/reporting"}},
+				},
+			},
+		},
+	}
+
+	if err := o.ProvisionCluster(context.Background(), "hash1", cluster); err != nil {
+		t.Fatalf("ProvisionCluster() returned unexpected error: %v", err)
+	}
+
+	adminKey, _ := AdminCredentialKey(clusterName)
+	fakeSecrets.mu.Lock()
+	adminPassword := fakeSecrets.secrets[adminKey]
+	fakeSecrets.mu.Unlock()
+
+	containerID, err := FindClusterContainerID(context.Background(), clusterName)
+	if err != nil {
+		t.Fatalf("FindClusterContainerID() returned unexpected error: %v", err)
+	}
+
+	// Create the table AS the owner role (via SET ROLE, which a
+	// superuser connection can always assume), not as the "postgres"
+	// superuser used to run this SQL: ALTER DEFAULT PRIVILEGES FOR ROLE
+	// only applies to objects subsequently created BY that specific
+	// role, so this is exactly the scenario it exists to cover.
+	ownerRole, err := OwnerRoleName("myapp")
+	if err != nil {
+		t.Fatalf("OwnerRoleName() returned unexpected error: %v", err)
+	}
+	createTableSQL := fmt.Sprintf("SET ROLE %s;\nCREATE TABLE t (id INT);\nRESET ROLE;\n", ownerRole)
+	if _, err := RunAdminSQL(context.Background(), containerID, adminPassword, "myapp", createTableSQL); err != nil {
+		t.Fatalf("creating test table: %v", err)
+	}
+
+	// The read-only grantee must have SELECT on that table, proving the
+	// grant statements actually landed in "myapp", not "postgres".
+	output, err := RunAdminSQL(context.Background(), containerID, adminPassword, "myapp", "SELECT has_table_privilege('myapp_analytics_reporting', 't', 'SELECT');")
+	if err != nil {
+		t.Fatalf("checking grantee privilege: %v", err)
+	}
+	if got := strings.TrimSpace(output); got != "t" {
+		t.Errorf("has_table_privilege(myapp_analytics_reporting, t, SELECT) = %q, want \"t\" (grantee should have SELECT on the target database's table)", got)
 	}
 }

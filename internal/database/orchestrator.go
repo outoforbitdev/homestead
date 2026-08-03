@@ -199,7 +199,7 @@ func (o *ClusterOrchestrator) provisionDatabase(ctx context.Context, containerID
 			if err != nil {
 				return err
 			}
-			if _, err := RunAdminSQL(ctx, containerID, adminPassword, CreateOwnerSQL(db.Name, role, password)); err != nil {
+			if _, err := RunAdminSQL(ctx, containerID, adminPassword, "postgres", CreateOwnerSQL(db.Name, role, password)); err != nil {
 				return fmt.Errorf("creating owner role/database: %w", err)
 			}
 			key, err := GranteeCredentialKey(clusterName, db.Name, stack, service)
@@ -240,7 +240,7 @@ func (o *ClusterOrchestrator) provisionDatabase(ctx context.Context, containerID
 			if err != nil {
 				return err
 			}
-			if _, err := RunAdminSQL(ctx, containerID, adminPassword, sql); err != nil {
+			if _, err := RunAdminSQL(ctx, containerID, adminPassword, db.Name, sql); err != nil {
 				return fmt.Errorf("creating grantee role %s: %w", role, err)
 			}
 			key, err := GranteeCredentialKey(clusterName, db.Name, stack, service)
@@ -257,8 +257,12 @@ func (o *ClusterOrchestrator) provisionDatabase(ctx context.Context, containerID
 
 // existsInPostgres runs an existence-check query (RoleExistsSQL or
 // DatabaseExistsSQL) and reports whether it returned a non-empty result.
+// Always connects to the "postgres" maintenance database: pg_roles and
+// pg_database are shared catalogs visible regardless of which database
+// the connection is attached to, so existence checks never need (and
+// must never require) a target logical database to already exist.
 func (o *ClusterOrchestrator) existsInPostgres(ctx context.Context, containerID, adminPassword, query string) (bool, error) {
-	output, err := RunAdminSQL(ctx, containerID, adminPassword, query)
+	output, err := RunAdminSQL(ctx, containerID, adminPassword, "postgres", query)
 	if err != nil {
 		return false, err
 	}
