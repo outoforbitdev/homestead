@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -113,11 +114,66 @@ func newSSHKey(t *testing.T) string {
 	return keyPath
 }
 
+// fakeSecretStore is an in-memory, thread-safe secrets store backing
+// fakeInfisicalHandler. It is shared between newFakeInfisicalServer (for
+// tests that need to read back a value the agent under test wrote via
+// SetSecret) and TestMain's package-wide shared server, which only ever
+// needs to seed and serve secrets, never read them back.
+type fakeSecretStore struct {
+	mu      sync.Mutex
+	secrets map[string]string
+}
+
+// newFakeSecretStore returns a fakeSecretStore seeded with a copy of seed,
+// so mutating the caller's map afterward can never affect the store.
+func newFakeSecretStore(seed map[string]string) *fakeSecretStore {
+	secrets := make(map[string]string, len(seed))
+	for k, v := range seed {
+		secrets[k] = v
+	}
+	return &fakeSecretStore{secrets: secrets}
+}
+
+// get returns the current value stored under key and whether it exists.
+func (s *fakeSecretStore) get(key string) (string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.secrets[key]
+	return v, ok
+}
+
+// set stores value under key, overwriting any existing value, mirroring
+// Infisical's create-or-update semantics from this fake's point of view.
+func (s *fakeSecretStore) set(key, value string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.secrets[key] = value
+}
+
+// list returns a snapshot copy of every stored secret, safe to range over
+// without holding the store's lock.
+func (s *fakeSecretStore) list() map[string]string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	out := make(map[string]string, len(s.secrets))
+	for k, v := range s.secrets {
+		out[k] = v
+	}
+	return out
+}
+
 // fakeInfisicalHandler returns an http.Handler implementing just enough of
-// Infisical's real REST API (Universal Auth login, list secrets) for the
-// real agent binary's Infisical client code to exercise against, without
-// needing a real Infisical instance. It accepts any client ID/secret.
-func fakeInfisicalHandler(secrets map[string]string) http.Handler {
+// Infisical's real REST API (Universal Auth login, list secrets, and
+// create/update a single secret) for the real agent binary's Infisical
+// client code to exercise against, without needing a real Infisical
+// instance. It accepts any client ID/secret, and reads/writes store for
+// every secrets operation.
+func fakeInfisicalHandler(store *fakeSecretStore) http.Handler {
+	type rawSecret struct {
+		SecretKey   string `json:"secretKey"`
+		SecretValue string `json:"secretValue"`
+	}
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/api/v1/auth/universal-auth/login", func(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]interface{}{
@@ -125,30 +181,68 @@ func fakeInfisicalHandler(secrets map[string]string) http.Handler {
 			"expiresIn":   3600,
 		})
 	})
+	// Exact match: GET (list) all secrets, used by the client's listSecrets.
 	mux.HandleFunc("/api/v4/secrets", func(w http.ResponseWriter, r *http.Request) {
-		type rawSecret struct {
-			SecretKey   string `json:"secretKey"`
-			SecretValue string `json:"secretValue"`
-		}
-		list := make([]rawSecret, 0, len(secrets))
-		for k, v := range secrets {
+		all := store.list()
+		list := make([]rawSecret, 0, len(all))
+		for k, v := range all {
 			list = append(list, rawSecret{SecretKey: k, SecretValue: v})
 		}
 		json.NewEncoder(w).Encode(map[string]interface{}{"secrets": list})
 	})
+	// Subtree match: POST (create) or PATCH (update) one secret by key,
+	// used by the client's createSecret/updateSecret (writeSecret).
+	mux.HandleFunc("/api/v4/secrets/", func(w http.ResponseWriter, r *http.Request) {
+		key := strings.TrimPrefix(r.URL.Path, "/api/v4/secrets/")
+		if key == "" {
+			http.NotFound(w, r)
+			return
+		}
+		var body struct {
+			SecretValue string `json:"secretValue"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		store.set(key, body.SecretValue)
+		json.NewEncoder(w).Encode(map[string]interface{}{"secretKey": key})
+	})
 	return mux
+}
+
+// fakeInfisicalServer wraps a fake Infisical REST API test server together
+// with the fakeSecretStore backing it, so a test can both seed initial
+// secrets at construction and later read back any secret the agent under
+// test wrote via SetSecret. It embeds *httptest.Server so existing usages
+// like server.URL and server.Close continue to work unchanged.
+type fakeInfisicalServer struct {
+	*httptest.Server
+	store *fakeSecretStore
 }
 
 // newFakeInfisicalServer starts a fake Infisical server seeded with the
 // given secrets, closed automatically at test cleanup. Use this when a
-// test needs specific seeded secrets or its own independent server
-// instance; tests that just need a working default should rely on
-// sharedInfisicalURL instead.
-func newFakeInfisicalServer(t *testing.T, secrets map[string]string) *httptest.Server {
+// test needs specific seeded secrets, its own independent server instance,
+// or to read back a secret written to it later; tests that just need a
+// working default should rely on sharedInfisicalURL instead.
+func newFakeInfisicalServer(t *testing.T, secrets map[string]string) *fakeInfisicalServer {
 	t.Helper()
-	server := httptest.NewServer(fakeInfisicalHandler(secrets))
+	store := newFakeSecretStore(secrets)
+	server := httptest.NewServer(fakeInfisicalHandler(store))
 	t.Cleanup(server.Close)
-	return server
+	return &fakeInfisicalServer{Server: server, store: store}
+}
+
+// fakeInfisicalStoredSecret returns the current value stored under key on
+// the fake Infisical server, or "" if no secret with that key was ever
+// written to it. Used by tests that need to read back a credential the
+// agent under test generated and wrote via SetSecret, without knowing the
+// value out of band.
+func fakeInfisicalStoredSecret(t *testing.T, server *fakeInfisicalServer, key string) string {
+	t.Helper()
+	v, _ := server.store.get(key)
+	return v
 }
 
 // agentConfigOptions configures writeAgentConfig's generated agent.yml.

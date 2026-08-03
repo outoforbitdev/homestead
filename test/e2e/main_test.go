@@ -95,7 +95,7 @@ func runTestMain(m *testing.M) int {
 		return 1
 	}
 
-	sharedInfisicalServer := httptest.NewServer(fakeInfisicalHandler(map[string]string{}))
+	sharedInfisicalServer := httptest.NewServer(fakeInfisicalHandler(newFakeSecretStore(map[string]string{})))
 	defer sharedInfisicalServer.Close()
 	sharedInfisicalURL = sharedInfisicalServer.URL
 
