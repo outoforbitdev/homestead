@@ -16,6 +16,7 @@ import (
 
 	"github.com/outoforbitdev/homestead/internal/agent"
 	agentconfig "github.com/outoforbitdev/homestead/internal/config"
+	"github.com/outoforbitdev/homestead/internal/database"
 	"github.com/outoforbitdev/homestead/internal/deployment"
 	"github.com/outoforbitdev/homestead/internal/docker"
 	"github.com/outoforbitdev/homestead/internal/health"
@@ -129,6 +130,15 @@ func main() {
 	}
 	dispatcher := agent.NewDispatcher(orchestrator, cfg.ConfigProvider.Git.LocalPath)
 
+	clusterOrchestrator := &database.ClusterOrchestrator{
+		StateStore:        stateStore,
+		SecretProvider:    secretProvider,
+		MaxRetries:        cfg.Deployment.MaxRetries,
+		RetryBaseInterval: time.Duration(cfg.Deployment.RetryBaseInterval),
+		HealthTimeout:     time.Duration(cfg.Deployment.HealthTimeout),
+	}
+	clusterDispatcher := database.NewClusterDispatcher(clusterOrchestrator)
+
 	networkCtx, networkCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	networkErr := network.EnsureNetwork(networkCtx, homesteadBackupNetwork)
 	networkCancel()
@@ -150,7 +160,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	lastHash, lastValidationFailure, lastManifest := pollManifest(ctx, configProvider, stateStore, status, dispatcher, "", "", nil)
+	lastHash, lastValidationFailure, lastManifest := pollManifest(ctx, configProvider, stateStore, status, dispatcher, clusterDispatcher, "", "", nil)
 
 	log.Println("homestead: agent running")
 
@@ -165,7 +175,7 @@ pollLoop:
 		case err := <-healthErrCh:
 			log.Fatalf("homestead: health server error: %v", err)
 		case <-ticker.C:
-			lastHash, lastValidationFailure, lastManifest = pollManifest(ctx, configProvider, stateStore, status, dispatcher, lastHash, lastValidationFailure, lastManifest)
+			lastHash, lastValidationFailure, lastManifest = pollManifest(ctx, configProvider, stateStore, status, dispatcher, clusterDispatcher, lastHash, lastValidationFailure, lastManifest)
 		}
 	}
 
@@ -199,17 +209,18 @@ pollLoop:
 // operating on the last valid manifest.
 //
 // On EVERY non-fatal return path, this function re-dispatches deployments
-// against whichever manifest is currently considered valid (the freshly
-// fetched one on this poll if there was one, otherwise the carried-over
-// lastManifest), not just when the SHA changed on this exact poll. Without
-// this, dispatch.go's "the next poll's own diff will notice the same stack
-// is still behind and try again once the lock is free" guarantee and
-// snapshot.go's DetectChanges "keeps being flagged as changed on every
-// subsequent poll until it's fixed" guarantee both silently stop firing
-// the moment the SHA stops moving, which is the common case: a stack whose
-// deploy was skipped due to lock contention, or that failed and exhausted
-// its retries, would otherwise never be retried again.
-func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvider, stateStore state.StateStore, status *health.Status, dispatcher *agent.Dispatcher, lastHash, lastValidationFailure string, lastManifest *manifest.Manifest) (string, string, *manifest.Manifest) {
+// and cluster provisioning against whichever manifest is currently
+// considered valid (the freshly fetched one on this poll if there was one,
+// otherwise the carried-over lastManifest), not just when the SHA changed
+// on this exact poll. Without this, dispatch.go's "the next poll's own
+// diff will notice the same stack is still behind and try again once the
+// lock is free" guarantee and snapshot.go's DetectChanges "keeps being
+// flagged as changed on every subsequent poll until it's fixed" guarantee
+// both silently stop firing the moment the SHA stops moving, which is the
+// common case: a stack or cluster whose deploy was skipped due to lock
+// contention, or that failed and exhausted its retries, would otherwise
+// never be retried again.
+func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvider, stateStore state.StateStore, status *health.Status, dispatcher *agent.Dispatcher, clusterDispatcher *database.ClusterDispatcher, lastHash, lastValidationFailure string, lastManifest *manifest.Manifest) (string, string, *manifest.Manifest) {
 	m, hash, err := configProvider.Fetch(ctx, lastHash)
 	if err != nil {
 		var depErr *git.DependencyError
@@ -220,38 +231,41 @@ func pollManifest(ctx context.Context, configProvider configprovider.ConfigProvi
 		if errors.As(err, &gitOpErr) {
 			status.RecordConfigProviderPoll(false, lastHash)
 			log.Printf("homestead: config_fetch_failed: %v", err)
-			dispatchIfManifestKnown(ctx, dispatcher, lastManifest, lastHash)
+			dispatchIfManifestKnown(ctx, dispatcher, clusterDispatcher, lastManifest, lastHash)
 			return lastHash, lastValidationFailure, lastManifest
 		}
 		status.RecordConfigProviderPoll(true, lastHash)
 		newValidationFailure := recordManifestValidationFailure(ctx, stateStore, err, lastValidationFailure)
-		dispatchIfManifestKnown(ctx, dispatcher, lastManifest, lastHash)
+		dispatchIfManifestKnown(ctx, dispatcher, clusterDispatcher, lastManifest, lastHash)
 		return lastHash, newValidationFailure, lastManifest
 	}
 	if m == nil {
 		status.RecordConfigProviderPoll(true, lastHash)
 		log.Println("homestead: manifest unchanged")
-		dispatchIfManifestKnown(ctx, dispatcher, lastManifest, lastHash)
+		dispatchIfManifestKnown(ctx, dispatcher, clusterDispatcher, lastManifest, lastHash)
 		return lastHash, "", lastManifest
 	}
 	status.RecordConfigProviderPoll(true, hash)
 	log.Printf("homestead: manifest changed: %s, %d stacks, %d clusters", hash, len(m.Stacks), len(m.DatabaseClusters))
 	dispatcher.DispatchChangedStacks(ctx, m, hash)
+	clusterDispatcher.DispatchChangedClusters(ctx, m, hash)
 	return hash, "", m
 }
 
-// dispatchIfManifestKnown re-dispatches deployments against lastManifest
-// when this poll didn't yield a fresh manifest (an unchanged SHA, a
-// transient git error, or a validation failure), so that a stack whose
-// deployment lock was held on a prior poll, or whose last attempt failed,
-// keeps being retried on every subsequent poll rather than only when the
-// git SHA itself next changes. Without this, technical-design.md Section
-// 11.5's "next poll's diff retries" guarantee and DetectChanges's "a
-// failed deploy keeps being flagged as changed" guarantee both silently
-// stop firing the moment the SHA stops moving, which is the common case.
-func dispatchIfManifestKnown(ctx context.Context, dispatcher *agent.Dispatcher, lastManifest *manifest.Manifest, lastHash string) {
+// dispatchIfManifestKnown re-dispatches deployments and cluster
+// provisioning against lastManifest when this poll didn't yield a fresh
+// manifest (an unchanged SHA, a transient git error, or a validation
+// failure), so that a stack or cluster whose deployment lock was held on a
+// prior poll, or whose last attempt failed, keeps being retried on every
+// subsequent poll rather than only when the git SHA itself next changes.
+// Without this, technical-design.md Section 11.5's "next poll's diff
+// retries" guarantee and DetectChanges's "a failed deploy keeps being
+// flagged as changed" guarantee both silently stop firing the moment the
+// SHA stops moving, which is the common case.
+func dispatchIfManifestKnown(ctx context.Context, dispatcher *agent.Dispatcher, clusterDispatcher *database.ClusterDispatcher, lastManifest *manifest.Manifest, lastHash string) {
 	if lastManifest != nil {
 		dispatcher.DispatchChangedStacks(ctx, lastManifest, lastHash)
+		clusterDispatcher.DispatchChangedClusters(ctx, lastManifest, lastHash)
 	}
 }
 
