@@ -98,7 +98,7 @@ func (e *missingSecretError) Error() string { return "secret not found: " + e.ke
 // still appears in use. This retries briefly rather than leaving a stale
 // volume behind that would silently corrupt the NEXT run of this same
 // fixed-name test (confirmed: this happened for real in this repo before
-// this fix — a leftover volume from one run caused the next run's
+// this fix, a leftover volume from one run caused the next run's
 // orchestrator to correctly skip already-provisioned work, but the
 // test's own fresh fake secret provider then failed asserting a
 // credential was never written).
