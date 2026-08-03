@@ -88,6 +88,34 @@ type missingSecretError struct{ key string }
 
 func (e *missingSecretError) Error() string { return "secret not found: " + e.key }
 
+// removeClusterVolume removes the named Docker volume a cluster's compose
+// template creates (internal/database/template.go's ComposeYAML declares
+// "<clusterName>_data", which Swarm prefixes with the stack name,
+// producing "<clusterName>_<clusterName>_data"). docker stack rm does
+// NOT remove named volumes, and is itself asynchronous (it returns before
+// the stack's container has actually finished terminating), so a volume
+// removal attempted immediately afterward can fail because the volume
+// still appears in use. This retries briefly rather than leaving a stale
+// volume behind that would silently corrupt the NEXT run of this same
+// fixed-name test (confirmed: this happened for real in this repo before
+// this fix — a leftover volume from one run caused the next run's
+// orchestrator to correctly skip already-provisioned work, but the
+// test's own fresh fake secret provider then failed asserting a
+// credential was never written).
+func removeClusterVolume(clusterName string) {
+	volumeName := clusterName + "_" + clusterName + "_data"
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if err := exec.Command("docker", "volume", "rm", volumeName).Run(); err == nil {
+			return
+		}
+		if time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
 func TestClusterOrchestrator_ProvisionCluster_CreatesDatabaseAndRoles(t *testing.T) {
 	skipUnlessSwarmActive(t)
 
@@ -97,6 +125,7 @@ func TestClusterOrchestrator_ProvisionCluster_CreatesDatabaseAndRoles(t *testing
 	t.Cleanup(func() {
 		exec.Command("docker", "stack", "rm", clusterName).Run()
 		exec.Command("docker", "network", "rm", ClusterNetworkName(clusterName)).Run()
+		removeClusterVolume(clusterName)
 	})
 
 	fakeStore := newFakeClusterStateStore()
@@ -179,6 +208,7 @@ func TestClusterOrchestrator_ProvisionCluster_RedeployDoesNotRegenerateCredentia
 	t.Cleanup(func() {
 		exec.Command("docker", "stack", "rm", clusterName).Run()
 		exec.Command("docker", "network", "rm", ClusterNetworkName(clusterName)).Run()
+		removeClusterVolume(clusterName)
 	})
 
 	fakeStore := newFakeClusterStateStore()
